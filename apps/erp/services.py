@@ -361,7 +361,10 @@ def checkout(user,data):
     elif data.get('customerMobile') and data['customerMobile']!='0000000000': customer=Customer.objects.filter(organization=user.organization,mobile=data['customerMobile']).first()
     method=data.get('paymentMethod','Cash')
     if method not in ['Cash','Card','Bank','UPI','Credit','Bank Transfer','Split']: raise ValidationError('Unsupported payment method.')
-    inv=Invoice.objects.create(organization=user.organization,invoiceNumber='',branch=loc,customer=customer,customerName=customer.name if customer else 'Walk-in Customer',customerMobile=customer.mobile if customer else '',salesperson=user,date=timezone.localdate(),paymentMethod=method,checkoutKey=key,checkoutFingerprint=fingerprint)
+    walkin_mobile=str(data.get('customerMobile') or '').strip()
+    if walkin_mobile=='0000000000': walkin_mobile=''
+    if len(walkin_mobile)>40: raise ValidationError('Customer mobile number is too long.')
+    inv=Invoice.objects.create(organization=user.organization,invoiceNumber='',branch=loc,customer=customer,customerName=customer.name if customer else 'Walk-in Customer',customerMobile=customer.mobile if customer else walkin_mobile,salesperson=user,date=timezone.localdate(),paymentMethod=method,checkoutKey=key,checkoutFingerprint=fingerprint)
     from .direct_perfume import prepare_lines,post_line
     prepared=prepare_lines(user,loc,cart)
     seen=set()

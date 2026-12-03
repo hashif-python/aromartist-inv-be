@@ -1,3 +1,4 @@
+import base64
 """Tenant-isolated Evolution API integration adapted from Fitque's WhatsApp architecture."""
 import base64
 import io

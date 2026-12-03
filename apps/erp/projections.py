@@ -15,7 +15,22 @@ class Projection(generics.GenericAPIView):
     mode='stock'
     def get(self,request):
         u=request.user;mode=self.mode
-        if mode=='stock': data=reports.stock_rows(u)
+        if mode=='stock':
+            receipts=scoped_erp(m.Receipt.objects.filter(organization=u.organization),u)
+            lines=m.ReceiptLine.objects.filter(organization=u.organization,receipt__in=receipts,acceptedQty__gt=0).select_related('receipt__order__supplier','receipt__order__warehouse','orderLine__material').order_by('-receipt__receiveDate','-created_at','-pk')
+            material_id=request.query_params.get('priceHistory')
+            if material_id:
+                if not svc.scoped_stocks(u).filter(material_id=material_id).exists():
+                    from rest_framework.exceptions import NotFound
+                    raise NotFound('Material not found in accessible stock.')
+                data=[{'id':l.pk,'date':l.receipt.receiveDate,'reference':l.receipt.grnNumber,'purchaseOrder':l.receipt.order.poNumber,'supplier':l.receipt.order.supplier.name,'warehouse':l.receipt.order.warehouse.name,'quantity':l.acceptedQty,'unit':l.orderLine.material.unit,'unitPrice':l.unitCost} for l in lines.filter(orderLine__material_id=material_id)]
+            else:
+                data=reports.stock_rows(u)
+                latest={}
+                for material,price in lines.values_list('orderLine__material_id','unitCost').iterator():
+                    latest.setdefault(str(material),price)
+                for row in data:
+                    if row['itemType']=='Raw Material': row['latestPurchasePrice']=latest.get(str(row['itemId']))
         elif mode=='low':
             data=[dict(r,shortage=max(0,r['minStock']-r['available'])) for r in reports.stock_rows(u) if r['stockStatus']!='Optimal']
         elif mode=='reports': data=reports.build_report(u,request.query_params)
@@ -69,7 +84,24 @@ class Projection(generics.GenericAPIView):
             if amount>s.BillSerializer(bill).get_balance(bill): raise ValidationError('Payment exceeds the bill balance.')
             reference=str(d.get('reference','')).strip()
             if len(reference)>120: raise ValidationError('Payment reference exceeds 120 characters.')
-            if d.get('method','Bank') not in ['Cash','Bank','Card','UPI','Bank Transfer','Petty Cash']: raise ValidationError('Unsupported payment method.')
+            payment_methods = {
+                'cash': 'Cash',
+                'bank': 'Bank',
+                'card': 'Card',
+                'upi': 'UPI',
+                'bank transfer': 'Bank Transfer',
+                'petty cash': 'Petty Cash',
+            }
+            raw_method = str(d.get('method', 'Bank')).strip()
+            method_key = ' '.join(
+                raw_method.lower().replace('_', ' ').replace('-', ' ').split()
+            )
+            method = payment_methods.get(method_key)
+            if method is None:
+                raise ValidationError({
+                    'method': f'Unsupported payment method: {raw_method}'
+                })
+            d['method'] = method
             p=m.SupplierPayment.objects.create(organization=u.organization,bill=bill,date=d.get('date') or localdate(),amount=amount,method=d.get('method','Bank'),reference=reference)
             bill.paid+=amount;bill.save();svc.ledger(u,amount,p.method,'Outflow',bill.billNumber,'Supplier payment','supplier_payment',p.pk,p.date);data={'id':p.pk,'amount':amount}
         else: raise ValidationError('Unsupported operation.')
