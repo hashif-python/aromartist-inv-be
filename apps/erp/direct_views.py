@@ -17,17 +17,12 @@ class PerfumeProducts(APIView):
         qs=m.Product.objects.filter(organization=request.user.organization,directBlend=True).order_by('name')
         if request.query_params.get('status') == 'active':qs=qs.filter(status='active')
         if pk:qs=qs.filter(pk=pk)
-        if not pk and request.query_params.get('catalogueSummary')=='1' and branch is None:
-            from .serializers import ProductSerializer
-            records=ProductSerializer(qs,many=True,context={'request':request}).data
-            return Response([dict(id=p['id'],name=p['name'],code=p['code'],fragranceName=p.get('fragranceName',''),fillVolumeMl=p['fillVolumeMl'],sellingPrice=p['sellingPrice'],status=p['status'],available=p['availableStock']) for p in records])
         if request.query_params.get('search'):qs=qs.filter(name__icontains=request.query_params['search'][:120])
         # Offset pagination is opt-in to preserve existing web consumers.
         try:offset=int(request.query_params.get('offset',0));limit=int(request.query_params.get('limit',200))
         except (ValueError,TypeError):raise ValidationError('Invalid catalogue pagination.')
         if offset<0 or not 1<=limit<=200:raise ValidationError('Invalid catalogue pagination.')
-        with s.pos_read_cache(request.user):
-            values=[product_data(p,request.user,branch) for p in qs.select_related("fragranceId")[offset:offset+limit]]
+        values=[product_data(p,request.user,branch) for p in qs[offset:offset+limit]]
         if pk:
             if not values:raise ValidationError('Product was not found.')
             return Response(values[0])
@@ -54,8 +49,9 @@ class BlendWorkspace(APIView):
 class BlendQuote(APIView):
     @transaction.atomic
     def post(self,request):
+        from .direct_perfume import perfume_stock_location
         permit(request.user,'sales.invoice.checkout','sales.pos')
-        from .direct_perfume import prepare_lines,requirements as product_requirements,perfume_stock_location
+        from .direct_perfume import prepare_lines,requirements as product_requirements
         from collections import defaultdict
         from decimal import Decimal
         branch=sale_branch(request.user,request.data);cart=request.data.get('cart')
@@ -65,13 +61,37 @@ class BlendQuote(APIView):
             product=products[row['productId']];qty=s.integer(row.get('qty'));total+=product._pricing['price']*qty;entries.append(dict(productId=product.pk,qty=qty,rate=product._pricing['price']))
             for required in product_requirements(product,qty):requirements[required['materialId']]+=required['quantity']
         from apps.promotions.services import calculate
-        offer=calculate(request.user.organization,branch,entries)
+        offer=calculate(request.user.organization,branch,entries,request.data.get("offerId"))
         promotion=offer['discount'] if offer else Decimal(0)
         manual=s.D(request.data.get('discount',0))
         if manual>total-promotion:raise ValidationError('Order discount exceeds subtotal after promotions.')
         payable=s.cash(total-promotion-manual)
+
+        stock_location=perfume_stock_location(request.user,branch)
+        stock_quantities=dict(
+            m.Stock.objects.filter(
+                organization=request.user.organization,
+                location=stock_location,
+                material_id__in=requirements.keys()
+            ).values_list('material_id','quantity')
+        )
+        missing_stock=[]
+        for material_id,required_qty in requirements.items():
+            available=stock_quantities.get(material_id,Decimal(0))
+            if available<required_qty:
+                material=m.Material.objects.get(pk=material_id)
+                missing_stock.append(
+                    f"{material.name}: required {required_qty}, "
+                    f"available {available} {material.unit}"
+                )
+        if missing_stock:
+            raise ValidationError({
+                'detail':'Insufficient stock at '+stock_location.name,
+                'materials':missing_stock
+            })
+
         taxes=s.tax_breakdown(payable,request.data)
-        return Response(s.json_num(dict(branchId=branch.pk,subtotal=s.cash(total),discount=promotion+manual,promotionDiscount=promotion,total=payable,taxTotal=taxes['tax'],**taxes,ingredients=[dict(materialId=k,name=m.Material.objects.get(pk=k).name,required=q,available=m.Stock.objects.get(location=perfume_stock_location(request.user,branch),material_id=k).quantity,unit=m.Material.objects.get(pk=k).unit) for k,q in sorted(requirements.items())])))
+        return Response(s.json_num(dict(branchId=branch.pk,subtotal=s.cash(total),discount=promotion+manual,promotionDiscount=promotion,total=payable,taxTotal=taxes['tax'],**taxes,ingredients=[dict(materialId=k,name=m.Material.objects.get(pk=k).name,required=q,available=stock_quantities.get(k, Decimal(0)),unit=m.Material.objects.get(pk=k).unit) for k,q in sorted(requirements.items())])))
 
 @extend_schema(exclude=True)
 class BlendStatus(APIView):
@@ -92,9 +112,5 @@ class FragrancePricing(APIView):
         permit(request.user,'inventory.product.view','inventory.product.create','inventory.product.edit','sales.invoice.checkout','sales.pos')
         if request.data.get('branchId') or (request.user.branch_id and request.user.branch.isVirtual):sale_branch(request.user,request.data)
         from .pricing import calculate
-        from .direct_perfume import suggested_name,recipe,packaging_for
         result=calculate(request.user,request.data)
-        bottle=s.owned(m.BottleSize,request.data.get('bottleSizeId'),request.user)
-        rows=recipe(request.user,request.data.get('recipe'))
-        packaging=packaging_for(request.user,bottle)
-        return Response(s.json_num(dict(sellingPrice=result['price'],pricing=result['snapshot'],pricingToken=result['token'],suggestedName=suggested_name(request.user,rows,bottle,request.data['fragranceType']),fillVolumeMl=bottle.volumeMl,packaging=packaging)))
+        return Response(s.json_num(dict(sellingPrice=result['price'],pricing=result['snapshot'],pricingToken=result['token'])))

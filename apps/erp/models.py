@@ -366,6 +366,7 @@ class Invoice(TenantModel):
     total=money()
     paid=money()
     paymentMethod=models.CharField(max_length=40)
+    payments=models.JSONField(default=list,blank=True)
     status=models.CharField(max_length=30,default='Paid')
     class Meta: constraints=[models.UniqueConstraint(fields=['organization','invoiceNumber'],name='invoice_number'),models.UniqueConstraint(fields=['organization','checkoutKey'],condition=~Q(checkoutKey=''),name='invoice_checkout_key')];indexes=[models.Index(fields=['organization','date'])]
 

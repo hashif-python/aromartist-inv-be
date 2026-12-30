@@ -521,7 +521,7 @@ class InvoiceSerializer(TenantSerializer):
     def get_items(self,o): return [{'id':l.pk,'productName':l.productName,'sku':l.sku,'qty':l.qty,'rate':l.rate,'discount':l.discount,'total':l.total,'costSnapshot':l.costSnapshot,'returnedQty':l.returned,'productId':l.product_id,'recipeSnapshot':l.recipeSnapshot,'packagingSnapshot':l.packagingSnapshot,'pricingSnapshot':l.pricingSnapshot} for l in o.lines.all()]
     @extend_schema_field(serializers.JSONField())
     def get_balance(self,o): return max(ZERO,o.total-o.paid-(m.SalesReturn.objects.filter(line__invoice=o).aggregate(n=Sum('refundAmount'))['n'] or ZERO))
-    class Meta(TenantSerializer.Meta): model=m.Invoice;read_only_fields=['checkoutKey','checkoutFingerprint']
+    class Meta(TenantSerializer.Meta): model=m.Invoice;read_only_fields=['checkoutKey','checkoutFingerprint','payments']
 
 class SalesReturnSerializer(TenantSerializer):
     invoiceNumber=serializers.CharField(source='line.invoice.invoiceNumber',read_only=True)

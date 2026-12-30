@@ -25,6 +25,7 @@ from apps.erp.serializers import CustomerSerializer
 from . import models as p
 
 logger=logging.getLogger(__name__)
+from apps.erp.split_payments import breakdown, payment_totals
 METHODS=['Cash','Card','UPI','Bank Transfer']
 
 def require(user,*codes):
@@ -52,17 +53,18 @@ def receipt(inv):
     tendered=sale.tendered if sale else inv.paid
     # Deliberately excludes formulation/cost snapshots and sensitive customer notes.
     returns=list(e.SalesReturn.objects.filter(line__invoice=inv).values('returnRef','qty','refundAmount','condition','reason','created_at','line__sku'))
-    return dict(id=inv.pk,invoiceNumber=inv.invoiceNumber,branchId=inv.branch_id,branchName=inv.branch.name,business=inv.organization.name,tendered=tendered,change=max(Decimal("0"),tendered-inv.paid) if inv.paymentMethod=="Cash" else Decimal("0"),customerName=inv.customerName,customerMobile=inv.customerMobile,cashier=inv.salesperson.first_name or inv.salesperson.username,date=inv.date,createdAt=inv.created_at,status=inv.status,paymentMethod=inv.paymentMethod,subtotal=inv.subtotal,discount=inv.discount,tax=inv.tax,total=inv.total,paid=inv.paid,stockPosted=True,returns=returns,lines=[dict(id=l.pk,variantId=l.variant_id or l.product_id,name=l.productName,sku=l.sku,qty=l.qty,rate=l.rate,discount=l.discount,total=l.total,returned=l.returned) for l in inv.lines.all()])
+    return dict(id=inv.pk,invoiceNumber=inv.invoiceNumber,branchId=inv.branch_id,branchName=inv.branch.name,business=inv.organization.name,tendered=tendered,change=max(Decimal("0"),tendered-inv.paid) if inv.paymentMethod=="Cash" else Decimal("0"),customerName=inv.customerName,customerMobile=inv.customerMobile,cashier=inv.salesperson.first_name or inv.salesperson.username,date=inv.date,createdAt=inv.created_at,status=inv.status,paymentMethod=inv.paymentMethod,payments=breakdown(inv),subtotal=inv.subtotal,discount=inv.discount,tax=inv.tax,total=inv.total,paid=inv.paid,stockPosted=True,returns=returns,lines=[dict(id=l.pk,variantId=l.variant_id or l.product_id,name=l.productName,sku=l.sku,qty=l.qty,rate=l.rate,discount=l.discount,total=l.total,returned=l.returned) for l in inv.lines.all()])
 
 def shift_summary(shift):
     inv=e.Invoice.objects.filter(pos_sale__shift=shift)
-    cash=inv.filter(paymentMethod='Cash').aggregate(n=Sum('paid'))['n'] or s.ZERO
-    noncash=inv.exclude(paymentMethod='Cash').aggregate(n=Sum('paid'))['n'] or s.ZERO
+    methods=payment_totals(inv)
+    cash=methods.get('Cash',s.ZERO)
+    noncash=sum(methods.values(),s.ZERO)-cash
     refs=e.SalesReturn.objects.filter(pos_refund__shift=shift,refundMethod='Cash').values_list('returnRef',flat=True)
     refunds=e.LedgerEntry.objects.filter(organization=shift.organization,source='sales_return',reference__in=refs).aggregate(n=Sum('amount'))['n'] or s.ZERO
     ins=shift.movements.filter(kind='In').aggregate(n=Sum('amount'))['n'] or s.ZERO
     outs=shift.movements.filter(kind='Out').aggregate(n=Sum('amount'))['n'] or s.ZERO
-    return dict(id=shift.pk,register=shift.register.name,branchId=shift.register.branch_id,openedAt=shift.opened_at,closedAt=shift.closed_at,closingRequested=shift.closingRequested,closedBy=shift.closedBy_id,opening=shift.opening,cashSales=cash,nonCash=noncash,cashRefunds=refunds,cashIn=ins,cashOut=outs,expected=shift.expected if shift.closed_at else shift.opening+cash-refunds+ins-outs,counted=shift.counted,difference=shift.difference)
+    return dict(id=shift.pk,register=shift.register.name,branchId=shift.register.branch_id,openedAt=shift.opened_at,closedAt=shift.closed_at,closingRequested=shift.closingRequested,closedBy=shift.closedBy_id,opening=shift.opening,cashSales=cash,nonCash=noncash,paymentTotals=methods,cashRefunds=refunds,cashIn=ins,cashOut=outs,expected=shift.expected if shift.closed_at else shift.opening+cash-refunds+ins-outs,counted=shift.counted,difference=shift.difference)
 
 @extend_schema(exclude=True)
 class Login(APIView):
@@ -112,7 +114,7 @@ class Mobile(APIView):
     def get(self,request,section,pk=None):
         u=request.user
         if section=='workspace':
-            return Response(s.json_num(dict(timezone=settings.TIME_ZONE,businessDate=timezone.localdate(),paymentMethods=METHODS,permissions=ProfileSerializer(u).data['permissions'],branches=[dict(id=b.pk,name=b.name,warehouse=b.warehouse_id,warehouseName=b.warehouse.name if b.warehouse else None,salesLocation=b.pk) for b in branches(u).select_related('warehouse')])))
+            return Response(s.json_num(dict(timezone=settings.TIME_ZONE,businessDate=timezone.localdate(),paymentMethods=METHODS+['Split'],permissions=ProfileSerializer(u).data['permissions'],branches=[dict(id=b.pk,name=b.name,warehouse=b.warehouse_id,warehouseName=b.warehouse.name if b.warehouse else None,salesLocation=b.pk) for b in branches(u).select_related('warehouse')])))
         b=branch(u,request.query_params.get('branchId'))
         search=request.query_params.get('search','').strip()[:120]
         if section in ['products','stock']:
@@ -147,9 +149,12 @@ class Mobile(APIView):
             return Response(s.json_num([receipt(i) for i in qs.order_by('-created_at')[:100]]))
         if section=='dashboard':
             require(u,'pos.dashboard.view')
-            qs=invoices(u,b).filter(created_at__date=timezone.localdate())
-            totals=lambda rows:rows.aggregate(n=Sum('paid'))['n'] or 0
-            return Response(s.json_num(dict(businessDate=timezone.localdate(),timezone=settings.TIME_ZONE,sales=qs.aggregate(n=Sum('total'))['n'] or 0,orders=qs.count(),cash=totals(qs.filter(paymentMethod='Cash')),other=totals(qs.exclude(paymentMethod='Cash')),drafts=p.Draft.objects.filter(cashier=u,branch=b,status='Draft').count(),returns=e.SalesReturn.objects.filter(line__invoice__in=qs).aggregate(n=Sum('refundAmount'))['n'] or 0,recent=[receipt(i) for i in qs.order_by('-created_at')[:5]])))
+            scope=invoices(u,b)
+            qs=scope.filter(date=timezone.localdate())
+            from apps.erp.collection_reports import collection_summary
+            collections=collection_summary(qs,scope,timezone.localdate(),timezone.localdate())
+            methods=collections['paymentTotals']
+            return Response(s.json_num(dict(collections=collections,scope='branch' if has(u,'pos.orders.branch') else 'cashier',businessDate=timezone.localdate(),timezone=settings.TIME_ZONE,sales=qs.aggregate(n=Sum('total'))['n'] or 0,orders=qs.count(),cash=methods.get('Cash',s.ZERO),other=sum(methods.values(),s.ZERO)-methods.get('Cash',s.ZERO),paymentTotals=methods,drafts=p.Draft.objects.filter(cashier=u,branch=b,status='Draft').count(),returns=collections['refunds'],recent=[receipt(i) for i in qs.order_by('-created_at')[:5]])))
         if section=='customers':
             require(u,'sales.customer.view','customers.quick_add','customers.manage')
             qs=e.Customer.objects.filter(organization=u.organization)
@@ -203,7 +208,7 @@ class Mobile(APIView):
             if not b.warehouse_id or b.warehouse.status!='active':raise ValidationError('Configure an active warehouse for this branch before checkout.')
             key=data.get('checkoutKey')
             if not isinstance(key,str) or not 8<=len(key)<=64:raise ValidationError('A stable checkout idempotency key is required.')
-            if data.get('paymentMethod') not in METHODS:raise ValidationError('Mobile supports Cash, Card, UPI and Bank Transfer. These record externally collected payments.')
+            if data.get('paymentMethod') not in METHODS+['Split']:raise ValidationError('Mobile supports Cash, Card, UPI and Bank Transfer. These record externally collected payments.')
             if not isinstance(data.get('cart'),list) or len(data['cart'])>100 or any(not isinstance(row,dict) for row in data['cart']):raise ValidationError('Invalid cart.')
             if s.D(data.get('discount',0)) or any(s.D(row.get('discount',0)) for row in data['cart']):require(u,'pos.discount.apply')
             existing=e.Invoice.objects.filter(organization=u.organization,checkoutKey=key).first()
@@ -214,7 +219,7 @@ class Mobile(APIView):
             if data.get('draftId') and (not draft or (draft.status!='Draft' and not (existing and draft.invoice_id==existing.pk))):raise ValidationError('Draft is unavailable or finalized.')
             if draft and draft.status=='Draft' and data.get('revision')!=draft.revision:raise ValidationError('Draft changed. Reload before checkout.')
             inv=s.checkout(u,{**data,'branchId':b.pk})
-            tendered=s.D(data.get('tendered',inv.total))
+            tendered=inv.total if inv.paymentMethod=='Split' else s.D(data.get('tendered',inv.total))
             if inv.paymentMethod=='Cash' and tendered<inv.total:raise ValidationError('Cash received is less than the invoice total.')
             if not existing:
                 sale,_=p.Sale.objects.get_or_create(invoice=inv,defaults=dict(organization=u.organization,shift=shift,tendered=tendered))

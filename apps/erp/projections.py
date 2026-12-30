@@ -44,6 +44,18 @@ class Projection(generics.GenericAPIView):
             data={'kpis':{'todaySales':day['salesSummary']['totalRevenue'],'todayGrossProfit':day['salesSummary']['grossProfit'],'monthSales':report['salesSummary']['totalRevenue'],'monthGrossProfit':report['salesSummary']['grossProfit'],'rawMaterialValue':inventory['rawMaterialsValue'],'finishedStockValue':inventory['finishedGoodsValue'],'lowStockItems':inventory['lowStockItemsCount'],'pendingTransfers':pending.count()},'salesTrend':report['salesTrendData'],'topProducts':[{'name':p['product'],'sales':p['qty'],'revenue':p['revenue']} for p in sorted(report['productPerformanceData'],key=lambda p:p['revenue'],reverse=True)[:5]],'alerts':alerts}
             permissions=effective_permissions(u)
             allowed=lambda *codes:'*' in permissions or any(c in permissions for c in codes)
+            if allowed('sales.view','sales.invoice.view','reports.finance','reports.branch','reports.view'):
+                from .collection_reports import collection_summary
+                scope=reports.invoice_scope(u)
+                branch=request.query_params.get('branch')
+                if branch and branch!='All Branches':scope=scope.filter(branch__name=branch)
+                start=request.query_params.get('fromDate',str(today));end=request.query_params.get('toDate',str(today))
+                for value in (start,end):
+                    if value:serializers.DateField().run_validation(value)
+                selected=scope
+                if start:selected=selected.filter(date__gte=start)
+                if end:selected=selected.filter(date__lte=end)
+                data['collections']=collection_summary(selected,scope,start,end)
             if not allowed('sales.view','sales.invoice.view','reports.finance','reports.branch','reports.view'):
                 for key in ['todaySales','todayGrossProfit','monthSales','monthGrossProfit']:data['kpis'].pop(key,None)
                 data['salesTrend']=[];data['topProducts']=[]

@@ -37,29 +37,7 @@ def json_num(value):
     if isinstance(value,dict): return {k:json_num(v) for k,v in value.items()}
     return value
 
-from contextvars import ContextVar
-from contextlib import contextmanager
-POS_READ_CACHE = ContextVar('pos_read_cache', default=None)
-
-@contextmanager
-def pos_read_cache(user):
-    token=POS_READ_CACHE.set((user, {}, {}))
-    try: yield
-    finally: POS_READ_CACHE.reset(token)
-
 def owned(model,value,user,field='pk'):
-    state=POS_READ_CACHE.get()
-    if state is not None and state[0] is user and field=='pk' and model.__name__ in ('Material','Fragrance','BottleSize'):
-        from apps.accounts.access import scoped_erp
-        cache=state[1]
-        if model not in cache:
-            qs=scoped_erp(model.objects.filter(organization=user.organization),user)
-            if model.__name__=='Material': qs=qs.select_related('categoryRef','subcategoryRef')
-            cache[model]={str(obj.pk):obj for obj in qs}
-        obj=cache[model].get(str(value))
-        if obj is None: raise ValidationError({field:f'{model.__name__} does not exist in your organization.'})
-        return obj
-
     from apps.accounts.access import scoped_erp
     try: return scoped_erp(model.objects.filter(organization=user.organization),user).get(**{field:value})
     except (model.DoesNotExist,ValueError): raise ValidationError({field:f'{model.__name__} does not exist in your organization.'})
@@ -348,11 +326,16 @@ def checkout(user,data):
         from django.contrib.auth import get_user_model
         get_user_model().objects.select_for_update().get(pk=user.pk)
         relevant={'branch':loc.pk,'customer':data.get('customerId'),'mobile':data.get('customerMobile'),'discount':str(data.get('discount',0)),'gstRate':str(data.get('gstRate',18)),'interState':data.get('interState',False),'method':data.get('paymentMethod','Cash'),'items':[{'id':row.get('productId') or row.get('id') or row.get('variantId'),'qty':str(row.get('qty')),'recipeRevision':row.get('recipeRevision'),'pricingToken':row.get('pricingToken'),'discount':str(row.get('discount',0))} for row in cart]}
+        if data.get("paymentMethod")=="Split":relevant["payments"]=data.get("payments")
+        if "offerId" in data:relevant["offerId"]=data["offerId"]
         fingerprint=hashlib.sha256(json.dumps(relevant,sort_keys=True).encode()).hexdigest()
         existing=Invoice.objects.filter(organization=user.organization,checkoutKey=key).first()
         if existing:
             if existing.salesperson_id!=user.pk or existing.branch_id!=loc.pk or existing.checkoutFingerprint!=fingerprint: raise ValidationError('This checkout request key was already used for a different sale.')
             return existing
+    from apps.accounts.permissions import has
+    if not has(user,"*") and (D(data.get("discount",0)) or any(D(row.get("discount",0)) for row in cart)):
+        raise ValidationError("Manual discounts require administrator access.")
     from apps.pos.models import Shift
     if Shift.objects.filter(cashier=user,register__branch=loc,closed_at=None,closingRequested=True).exists(): raise ValidationError('Register closing is awaiting approval; new sales are blocked.')
     if not cart: raise ValidationError('Cart cannot be empty.')
@@ -361,10 +344,7 @@ def checkout(user,data):
     elif data.get('customerMobile') and data['customerMobile']!='0000000000': customer=Customer.objects.filter(organization=user.organization,mobile=data['customerMobile']).first()
     method=data.get('paymentMethod','Cash')
     if method not in ['Cash','Card','Bank','UPI','Credit','Bank Transfer','Split']: raise ValidationError('Unsupported payment method.')
-    walkin_mobile=str(data.get('customerMobile') or '').strip()
-    if walkin_mobile=='0000000000': walkin_mobile=''
-    if len(walkin_mobile)>40: raise ValidationError('Customer mobile number is too long.')
-    inv=Invoice.objects.create(organization=user.organization,invoiceNumber='',branch=loc,customer=customer,customerName=customer.name if customer else 'Walk-in Customer',customerMobile=customer.mobile if customer else walkin_mobile,salesperson=user,date=timezone.localdate(),paymentMethod=method,checkoutKey=key,checkoutFingerprint=fingerprint)
+    inv=Invoice.objects.create(organization=user.organization,invoiceNumber='',branch=loc,customer=customer,customerName=customer.name if customer else 'Walk-in Customer',customerMobile=customer.mobile if customer else '',salesperson=user,date=timezone.localdate(),paymentMethod=method,checkoutKey=key,checkoutFingerprint=fingerprint)
     from .direct_perfume import prepare_lines,post_line
     prepared=prepare_lines(user,loc,cart)
     seen=set()
@@ -386,7 +366,7 @@ def checkout(user,data):
         inv.subtotal+=total
     from apps.promotions.services import apply_to_invoice
     inv.total=inv.subtotal
-    promotion=apply_to_invoice(inv) or ZERO
+    promotion=apply_to_invoice(inv,data.get("offerId")) or ZERO
     manual=D(data.get('discount',0))
     remaining=inv.subtotal-promotion
     if manual>remaining: raise ValidationError('Order discount exceeds subtotal.')
@@ -399,13 +379,24 @@ def checkout(user,data):
         l.total=cash(l.total-allocated);l.save(update_fields=['total'])
     inv.discount=promotion+manual
     inv.total=cash(inv.subtotal-inv.discount)
+    if data.get("expectedTotal") is not None and D(data["expectedTotal"])!=inv.total:raise ValidationError("Offer or price changed. Review the cart before payment.")
     for field,value in tax_breakdown(inv.total,data).items():setattr(inv,field,value)
     tendered=D(data.get('tendered',inv.total))
     if method=='Cash' and tendered<inv.total: raise ValidationError('Cash received is below the invoice total.')
     inv.paid=ZERO if method=='Credit' else inv.total
     if method=='Credit' and not customer: raise ValidationError('A registered customer is required for credit sales.')
+    from .split_payments import validate_payments
+    if method=='Split':
+        inv.payments=validate_payments(data.get('payments'),inv.total)
+        tendered=inv.total
+    elif data.get('payments'):
+        raise ValidationError('Select Split payment to use multiple methods.')
     inv.status='Unpaid' if method=='Credit' else 'Paid';inv.save()
-    ledger(user,inv.paid,method,'Inflow',inv.invoiceNumber,'POS sale','invoice',inv.pk)
+    if method=='Split':
+        for payment in inv.payments:
+            ledger(user,Decimal(payment['amount']),payment['method'],'Inflow',inv.invoiceNumber,'POS sale - '+payment['method'],'invoice',inv.pk)
+    else:
+        ledger(user,inv.paid,method,'Inflow',inv.invoiceNumber,'POS sale','invoice',inv.pk)
     from apps.pos.models import Shift,Sale
     shift=Shift.objects.filter(cashier=user,register__branch=loc,closed_at=None).first()
     if shift:Sale.objects.get_or_create(invoice=inv,defaults=dict(organization=user.organization,shift=shift,tendered=tendered))
@@ -490,3 +481,9 @@ def recipe_lines(v):
     rows=[SimpleNamespace(material=l.material,material_id=l.material_id,qty=(v.fillVolumeMl*l.percentage/100).quantize(Decimal('.0001'))) for l in v.formulaId.percentages.select_related('material').order_by('material_id')]
     rows += [SimpleNamespace(material=l.material,material_id=l.material_id,qty=l.qty) for l in v.packaging.select_related('material').order_by('material_id')]
     return rows
+
+
+# Request-scoped POS read cache compatibility
+from contextvars import ContextVar
+
+POS_READ_CACHE = ContextVar("pos_read_cache", default=None)

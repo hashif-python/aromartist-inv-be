@@ -11,13 +11,13 @@ from apps.erp.services import integer, location
 from apps.erp.pricing import for_product
 
 def manager(user):
-    if not (user.is_superuser or has(user,'sales.pos') and has(user,'pos.discount.apply')):raise PermissionDenied('Offer management permission required.')
+    if not (user.is_superuser or has(user,'*')):raise PermissionDenied('Offer management permission required.')
 class Offers(APIView):
     def get(self,request):
         branch=request.query_params.get('branchId')
         qs=Offer.objects.filter(organization=request.user.organization)
-        if not (request.user.is_superuser or has(request.user,'pos.discount.apply')):
-            qs=qs.filter(status='active',automatic=True)
+        if not (request.user.is_superuser or has(request.user,'*')):
+            qs=qs.filter(status='active')
         if branch:
             qs=qs.filter(models.Q(branches__isnull=True)|models.Q(branches__pk=branch)).distinct()
         return Response(OfferSerializer(qs.order_by('-priority','name'),many=True).data)
@@ -28,6 +28,16 @@ class Offers(APIView):
         return Response(OfferSerializer(obj).data,status=201)
 from django.db import models
 class OfferDetail(APIView):
+    def get(self,request,pk):
+        manager(request.user)
+        return Response(OfferSerializer(get_object_or_404(Offer,pk=pk,organization=request.user.organization)).data)
+    def delete(self,request,pk):
+        manager(request.user)
+        obj=get_object_or_404(Offer,pk=pk,organization=request.user.organization)
+        from django.db.models.deletion import ProtectedError
+        try:obj.delete()
+        except ProtectedError:raise ValidationError('Offer has invoice history. Archive it instead.')
+        return Response(status=204)
     def patch(self,request,pk):
         manager(request.user)
         obj=get_object_or_404(Offer,pk=pk,organization=request.user.organization)
@@ -43,6 +53,6 @@ class Preview(APIView):
         products={str(p.pk):p for p in Product.objects.filter(organization=request.user.organization,pk__in=ids,status='active')}
         if len(products)!=len(set(ids)):raise ValidationError('Invalid products.')
         lines=[{'productId':r['productId'],'qty':integer(r.get('qty')),'rate':for_product(request.user,products[str(r['productId'])])['price'] if products[str(r['productId'])].directBlend else products[str(r['productId'])].sellingPrice} for r in rows]
-        result=calculate(request.user.organization,branch,lines)
+        result=calculate(request.user.organization,branch,lines,request.data.get("offerId"))
         subtotal=sum((l['rate']*l['qty'] for l in lines),0)
         return Response({'subtotal':str(subtotal),'discount':str(result['discount'] if result else 0),'total':str(subtotal-(result['discount'] if result else 0)),'offer':{'id':result['offer'].pk,'name':result['offer'].name} if result else None})
