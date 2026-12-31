@@ -17,6 +17,8 @@ class PerfumeProducts(APIView):
         qs=m.Product.objects.filter(organization=request.user.organization,directBlend=True).order_by('name','pk')
         if request.query_params.get('status') == 'active':qs=qs.filter(status='active')
         if pk:qs=qs.filter(pk=pk)
+        elif request.query_params.get('ids'):
+            qs=qs.filter(pk__in=request.query_params['ids'].split(',')[:101])
         if request.query_params.get('search'):
             from django.db.models import Q
             query=request.query_params['search'][:120]

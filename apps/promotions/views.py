@@ -36,7 +36,18 @@ class Offers(APIView):
                 raise PermissionDenied('Branch is outside your offer access scope.')
             qs=qs.filter(models.Q(branches__isnull=True)|models.Q(branches__pk=branch)).distinct()
         scopes=management_scopes(request.user)
-        return Response([offer_data(o,request.user,scopes) for o in qs.prefetch_related('products','branches').order_by('-priority','name')])
+        qs=qs.prefetch_related('products','branches').order_by('-priority','name','pk')
+        if 'page' in request.query_params:
+            from apps.erp.pagination import CataloguePagination
+            search=request.query_params.get('search','').strip()[:120]
+            if search:qs=qs.filter(models.Q(name__icontains=search)|models.Q(code__icontains=search))
+            kind=request.query_params.get('kind')
+            if kind not in (None,'offers','coupons'):raise ValidationError('Invalid promotion filter.')
+            if kind:qs=qs.filter(requires_coupon=(kind=='coupons'))
+            paginator=CataloguePagination()
+            page=paginator.paginate_queryset(qs,request)
+            return paginator.get_paginated_response([offer_data(o,request.user,scopes) for o in page])
+        return Response([offer_data(o,request.user,scopes) for o in qs])
     @transaction.atomic
     def post(self,request):
         offer_scope(request.user,'create')

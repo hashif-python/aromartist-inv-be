@@ -5,7 +5,7 @@ from datetime import datetime,date
 from zoneinfo import ZoneInfo
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q,Sum
+from django.db.models import Q,Sum,Exists,OuterRef
 from django.utils import timezone
 from django.contrib.auth import authenticate
 from drf_spectacular.utils import extend_schema
@@ -22,6 +22,7 @@ from apps.accounts.serializers import ProfileSerializer
 from apps.accounts.models import Organization
 from apps.erp import models as e,services as s
 from apps.erp.serializers import CustomerSerializer
+from apps.erp.pagination import CataloguePagination
 from . import models as p
 
 logger=logging.getLogger(__name__)
@@ -95,6 +96,19 @@ def register_status(user, b, lock=False):
                 businessDate=timezone.localdate(),shiftId=shift.pk if shift else None,
                 shiftBranchId=shift.register.branch_id if shift else None,
                 registerName=shift.register.name if shift else None),shift
+
+
+def mobile_page(queryset, request, legacy_limit):
+    """Opt-in counted pages without changing legacy arrays or detail responses."""
+    if 'page' not in request.query_params:
+        return queryset[:legacy_limit], None
+    paginator = CataloguePagination()
+    return paginator.paginate_queryset(queryset, request), paginator
+
+
+def page_response(rows, paginator):
+    rows = s.json_num(rows)
+    return paginator.get_paginated_response(rows) if paginator else Response(rows)
 
 
 def draft_data(d):
@@ -177,9 +191,13 @@ class Mobile(APIView):
             if search:qs=qs.filter(Q(productId__name__icontains=search)|Q(sku__icontains=search)|Q(barcode__icontains=search)|Q(productId__fragranceId__name__icontains=search)|Q(bottleSizeId__name__icontains=search))
             if request.query_params.get('ids'):qs=qs.filter(pk__in=request.query_params['ids'].split(',')[:100])
             if request.query_params.get('category'):qs=qs.filter(productId__category=request.query_params['category'])
-            stocks=dict(e.Stock.objects.filter(location=s.stock_location(u,b),variant__isnull=False).values_list('variant_id','quantity'))
-            rows=[dict(id=v.pk,name=v.productId.name,fragrance=v.productId.fragranceId.name if v.productId.fragranceId else '',sku=v.sku,barcode=v.barcode,bottleSize=v.bottleSizeId.name,concentration=v.concentrationId.name,category=v.productId.category,price=v.sellingPrice,available=stocks.get(v.pk,0),location=b.name) for v in qs.order_by('productId__name','sku')[:200]]
-            return Response(s.json_num(rows))
+            if section=='products' and request.query_params.get('categoriesOnly')=='1':
+                return Response(list(qs.exclude(productId__category='').order_by('productId__category').values_list('productId__category',flat=True).distinct()))
+            variants,paginator=mobile_page(qs.order_by('productId__name','sku','pk'),request,200)
+            variants=list(variants)
+            stocks=dict(e.Stock.objects.filter(location=s.stock_location(u,b),variant_id__in=[v.pk for v in variants]).values_list('variant_id','quantity'))
+            rows=[dict(id=v.pk,name=v.productId.name,fragrance=v.productId.fragranceId.name if v.productId.fragranceId else '',sku=v.sku,barcode=v.barcode,bottleSize=v.bottleSizeId.name,concentration=v.concentrationId.name,category=v.productId.category,price=v.sellingPrice,available=stocks.get(v.pk,0),location=b.name) for v in variants]
+            return page_response(rows,paginator)
         if section in ['orders','today','receipt','status']:
             require(u,'pos.order.view','sales.invoice.view','sales.view')
             qs=invoices(u,b)
@@ -200,7 +218,10 @@ class Mobile(APIView):
                         except ValueError:raise ValidationError('Use YYYY-MM-DD dates.')
                         qs=qs.filter(**{lookup:day})
             if search:qs=qs.filter(Q(invoiceNumber__icontains=search)|Q(customerName__icontains=search)|Q(lines__productName__icontains=search)).distinct()
-            return Response(s.json_num([receipt(i) for i in qs.order_by('-created_at')[:100]]))
+            if request.query_params.get('returned')=='1':
+                qs=qs.filter(Exists(e.SalesReturn.objects.filter(line__invoice_id=OuterRef('pk'))))
+            page,paginator=mobile_page(qs.order_by('-created_at','-pk'),request,100)
+            return page_response([receipt(i) for i in page],paginator)
         if section=='dashboard':
             require(u,'pos.dashboard.view')
             scope=invoices(u,b)
@@ -213,11 +234,14 @@ class Mobile(APIView):
             require(u,'sales.customer.view','customers.quick_add','customers.manage')
             qs=e.Customer.objects.filter(organization=u.organization)
             if search:qs=qs.filter(Q(name__icontains=search)|Q(mobile__icontains=search))
-            return Response(s.json_num(list(qs.order_by('name').values('id','name','mobile','email','address')[:100])))
+            page,paginator=mobile_page(qs.order_by('name','pk').values('id','name','mobile','email','address'),request,100)
+            return page_response(list(page),paginator)
         if section=='drafts':
             require(u,'pos.order.edit_draft')
             rows=p.Draft.objects.filter(organization=u.organization,cashier=u,branch=b,status='Draft')
-            return Response(s.json_num([dict(id=d.pk,label=d.label,payload=d.payload,revision=d.revision,status=d.status) for d in rows.order_by('-updated_at')[:100]]))
+            if search and 'page' in request.query_params:rows=rows.filter(label__icontains=search)
+            page,paginator=mobile_page(rows.order_by('-updated_at','-pk'),request,100)
+            return page_response([draft_data(d) for d in page],paginator)
         if section in ['registers','shifts']:
             require(u,'pos.register.open','pos.register.close')
             if section=='registers':return Response(list(p.Register.objects.filter(organization=u.organization,branch=b,active=True).values('id','name','discrepancyLimit')))

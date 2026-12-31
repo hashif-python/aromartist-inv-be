@@ -1,6 +1,8 @@
 """Read-only, branch-scoped mobile stock catalogue with independent perfume capacity."""
 from itertools import islice
-from django.db.models import Q
+from decimal import Decimal
+from django.db.models import Q,OuterRef,Subquery,Value,DecimalField
+from django.db.models.functions import Coalesce
 from rest_framework.exceptions import ValidationError
 from apps.erp import models as m, services as s
 from apps.erp.direct_perfume import perfume_stock_location, producible_stock
@@ -35,6 +37,7 @@ def stock_page(user, branch, params):
         qs = m.Product.objects.filter(organization=user.organization, directBlend=True, status='active').select_related('fragranceId').order_by('name', 'pk')
         if search:
             qs = qs.filter(Q(name__icontains=search) | Q(code__icontains=search) | Q(formulaNo__icontains=search) | Q(fragranceId__name__icontains=search))
+        if availability=='all':qs=qs[offset:offset+limit+1]
         for product in qs.iterator(chunk_size=100):
             issue = ''
             try:
@@ -61,19 +64,22 @@ def stock_page(user, branch, params):
             qs = qs.filter(Q(productId__name__icontains=search) | Q(sku__icontains=search) |
                            Q(barcode__icontains=search) | Q(productId__fragranceId__name__icontains=search) |
                            Q(bottleSizeId__name__icontains=search))
-        balances = dict(m.Stock.objects.filter(organization=user.organization, location=location, variant__isnull=False).values_list('variant_id', 'quantity'))
-        for variant in qs.iterator(chunk_size=100):
-            available = balances.get(variant.pk, 0)
-            if _matches(available, availability):
-                yield dict(id=variant.pk, name=variant.productId.name, sku=variant.sku,
-                           fragrance=variant.productId.fragranceId.name if variant.productId.fragranceId_id else '',
-                           bottleSize=variant.bottleSizeId.name, concentration=variant.concentrationId.name,
-                           category=variant.productId.category, price=variant.sellingPrice,
-                           available=available, location=location.name, kind='finished')
+        quantities=m.Stock.objects.filter(organization=user.organization,location=location,variant_id=OuterRef('pk')).values('quantity')[:1]
+        qs=qs.annotate(_available=Coalesce(Subquery(quantities),Value(Decimal('0')),output_field=DecimalField(max_digits=18,decimal_places=4)))
+        if availability=='available':qs=qs.filter(_available__gt=0)
+        elif availability=='low':qs=qs.filter(_available__gt=0,_available__lt=5)
+        elif availability=='out':qs=qs.filter(_available__lte=0)
+        for variant in qs[offset:offset+limit+1].iterator(chunk_size=100):
+            yield dict(id=variant.pk, name=variant.productId.name, sku=variant.sku,
+                       fragrance=variant.productId.fragranceId.name if variant.productId.fragranceId_id else '',
+                       bottleSize=variant.bottleSizeId.name, concentration=variant.concentrationId.name,
+                       category=variant.productId.category, price=variant.sellingPrice,
+                       available=variant._available, location=location.name, kind='finished')
 
     token = s.POS_READ_CACHE.set((user, {}, {}))
     try:
-        records = list(islice(formulated_rows() if kind == 'formulated' else finished_rows(), offset, offset + limit + 1))
+        start=0 if kind=='finished' or availability=='all' else offset
+        records = list(islice(formulated_rows() if kind == 'formulated' else finished_rows(), start, start + limit + 1))
     finally:
         s.POS_READ_CACHE.reset(token)
     return s.json_num(dict(results=records[:limit], hasMore=len(records) > limit, offset=offset, limit=limit, kind=kind))
