@@ -13,6 +13,9 @@ class RetailOffers(TestCase):
         self.bottle30=m.BottleSize.objects.create(organization=self.org,name='30 ml',volumeMl=30,bottleMaterialRef=self.bot)
         self.v30=m.Variant.objects.create(organization=self.org,name='Perfume 30 ml',sku='P30',productId=self.prod,fragranceId=self.fr,bottleSizeId=self.bottle30,concentrationId=self.conc,formulaId=self.form,sellingPrice=399,minSellingPrice=350)
         m.Stock.objects.create(organization=self.org,location=self.br,variant=self.v30,quantity=20)
+        self.bottle100=m.BottleSize.objects.create(organization=self.org,name='100 ml',volumeMl=100,bottleMaterialRef=self.bot)
+        self.v100=m.Variant.objects.create(organization=self.org,name='Perfume 100 ml',sku='P100',productId=self.prod,fragranceId=self.fr,bottleSizeId=self.bottle100,concentrationId=self.conc,formulaId=self.form,sellingPrice=999,minSellingPrice=800)
+        m.Stock.objects.create(organization=self.org,location=self.br,variant=self.v100,quantity=20)
 
     def api_post(self,path,data,status=200):
         result=self.api.post('/api/v1/'+path+'/',data,format='json')
@@ -52,6 +55,54 @@ class RetailOffers(TestCase):
         self.offer('BUY_50_REWARD_30_50',repeatable=True)
         for rows,discount in [([(self.v,3)],599), ([(self.v,6)],1198), ([(self.v,4),(self.v30,2)],798), ([(self.v,3),(self.v30,3)],399)]:
             self.assertEqual(self.api_post('perfume-quote',self.cart(*rows))['promotionDiscount'],discount)
+
+    def test_100ml_bundle_eligible_reward_sizes_and_exclusions(self):
+        offer=self.offer('BUY_50_REWARD_30_50')
+        for rows,discount in [
+            ([(self.v100,3)],999),
+            ([(self.v100,2),(self.v,1)],599),
+            ([(self.v100,2),(self.v30,1)],399),
+            ([(self.v100,2)],0),
+            ([(self.v,2),(self.v100,1)],0),
+            ([(self.v100,1),(self.v,1),(self.v30,1)],0),
+            ([(self.v100,1),(self.v30,2)],0),
+            ([(self.v100,2),(self.v,1),(self.v30,1)],399),
+        ]:
+            with self.subTest(rows=[(v.sku,q) for v,q in rows]):
+                quote=self.api_post('perfume-quote',self.cart(*rows))
+                self.assertEqual(quote['promotionDiscount'],discount)
+                if discount:
+                    self.assertEqual(quote['offer']['id'],offer['id'])
+                else:self.assertIsNone(quote['offer'])
+
+    def test_100ml_mobile_checkout_preserves_paid_units_and_deducts_free_stock(self):
+        self.offer('BUY_50_REWARD_30_50')
+        self.api.force_authenticate(self.cashier)
+        self.api_post('pos/mobile/shifts',dict(branchId=self.br.pk,registerId=self.reg.pk,opening=100),201)
+        cart=self.cart((self.v100,2),(self.v,1))
+        quote=self.api_post('perfume-quote',cart)
+        self.assertEqual((quote['subtotal'],quote['promotionDiscount'],quote['total']),(2597,599,1998))
+        self.assertEqual(quote['offer']['rewardAllocations'],[dict(key=self.v.pk,discount=599)])
+        inv=self.api_post('pos/mobile/checkout',{**cart,'expectedTotal':1998,'checkoutKey':'retail-100ml-mobile'},201)['invoice']
+        self.assertEqual(inv['total'],1998)
+        self.assertEqual(m.InvoiceLine.objects.get(variant=self.v).total,0)
+        self.assertEqual(m.InvoiceLine.objects.get(variant=self.v100).total,1998)
+        self.assertEqual(m.Stock.objects.get(variant=self.v,location=self.br).quantity,19)
+        self.assertEqual(m.Stock.objects.get(variant=self.v100,location=self.br).quantity,18)
+
+
+    def test_repeatable_50_and_100ml_groups_do_not_double_use_units(self):
+        self.offer('BUY_50_REWARD_30_50',repeatable=True)
+        for rows,discount in [
+            ([(self.v100,6)],1998),
+            ([(self.v100,4),(self.v,2)],1198),
+            ([(self.v100,3),(self.v,2),(self.v30,1)],1398),
+            ([(self.v100,1),(self.v,4),(self.v30,1)],399),
+            ([(self.v100,2),(self.v,2),(self.v30,2)],798),
+            ([(self.v100,3),(self.v,3)],1598),
+        ]:
+            with self.subTest(rows=[(v.sku,q) for v,q in rows]):
+                self.assertEqual(self.api_post('perfume-quote',self.cart(*rows))['promotionDiscount'],discount)
 
     def test_single_item_voucher_rejects_multi_quantity_and_redeems_once(self):
         offer=self.offer('SINGLE_ITEM_VOUCHER')
@@ -114,6 +165,25 @@ class DirectRetailOfferTest(TestCase):
         self.assertEqual(quote.status_code,200,quote.data)
         self.assertEqual((quote.data['promotionDiscount'],quote.data['total']),(300,1000))
         inv=self.api.post('/api/v1/sales/pos/checkout/',{**body,'expectedTotal':1000,'checkoutKey':'retail-direct-50-30'},format='json')
+        self.assertEqual(inv.status_code,201,inv.data)
+        self.assertEqual(m.InvoiceLine.objects.get(product_id=q.data['id']).total,0)
+        self.assertEqual(m.Stock.objects.get(location=self.br,material=self.packaging[0]).quantity,97)
+
+    def test_direct_100ml_offer_uses_catalogue_sizes_instead_of_client_volume(self):
+        self.bottle.volumeMl=100;self.bottle.save()
+        size50=m.BottleSize.objects.create(organization=self.org,name='50 ml',volumeMl=50,bottleMaterialRef=self.packaging[0],capMaterialRef=self.packaging[1],pumpMaterialRef=self.packaging[2],labelMaterialRef=self.packaging[3])
+        self.rose.pricesByType={'EDP':{self.bottle.pk:'999',size50.pk:'599'}};self.rose.save()
+        p=self.api.post('/api/v1/perfume-products/',{**self.payload,'fillVolumeMl':100},format='json')
+        self.assertEqual(p.status_code,201,p.data)
+        q=self.api.post('/api/v1/perfume-products/',{**self.payload,'bottleSizeId':size50.pk,'fillVolumeMl':50},format='json')
+        self.assertEqual(q.status_code,201,q.data)
+        Offer.objects.create(organization=self.org,rule='BUY_50_REWARD_30_50',name='Large bottle sale',code='B2G1-LARGE',offer_type='BUY_X_GET_Y',buy_quantity=2,get_quantity=1,status='active',repeatable=False)
+        cart=[dict(productId=r.data['id'],qty=qty,recipeRevision=r.data['recipeRevision'],pricingToken=r.data['pricingToken'],volumeMl=1) for r,qty in [(p,2),(q,1)]]
+        body=dict(branchId=self.br.pk,cart=cart,paymentMethod='Cash',tendered=10000)
+        quote=self.api.post('/api/v1/perfume-quote/',body,format='json')
+        self.assertEqual(quote.status_code,200,quote.data)
+        self.assertEqual((quote.data['subtotal'],quote.data['promotionDiscount'],quote.data['total']),(2597,599,1998))
+        inv=self.api.post('/api/v1/sales/pos/checkout/',{**body,'expectedTotal':1998,'checkoutKey':'retail-direct-100-50'},format='json')
         self.assertEqual(inv.status_code,201,inv.data)
         self.assertEqual(m.InvoiceLine.objects.get(product_id=q.data['id']).total,0)
         self.assertEqual(m.Stock.objects.get(location=self.br,material=self.packaging[0]).quantity,97)

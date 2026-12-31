@@ -15,7 +15,7 @@ class OfferSerializer(serializers.ModelSerializer):
         coupon=data.get('requires_coupon',getattr(self.instance,'requires_coupon',False))
         if rule=='BUY_50_REWARD_30_50':
             if kind!='BUY_X_GET_Y' or coupon or data.get('buy_quantity',getattr(self.instance,'buy_quantity',1))!=2 or data.get('get_quantity',getattr(self.instance,'get_quantity',1))!=1:
-                raise serializers.ValidationError({'rule':'The 50 ml offer requires Buy 2 Get 1, without coupon activation.'})
+                raise serializers.ValidationError({'rule':'The 50/100 ml offer requires Buy 2 Get 1, without coupon activation.'})
         elif rule=='SINGLE_ITEM_VOUCHER':
             if kind!='FIXED_DISCOUNT' or not coupon:
                 raise serializers.ValidationError({'rule':'A single-product voucher must be a fixed-amount coupon.'})

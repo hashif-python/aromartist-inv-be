@@ -3,7 +3,7 @@ from apps.erp.models import TenantModel, Product, Location, Invoice, money
 
 class Offer(TenantModel):
     TYPES=[('BUY_X_GET_Y','Buy X Get Y'),('PERCENTAGE_DISCOUNT','Percentage discount'),('FIXED_DISCOUNT','Fixed discount')]
-    RULES=[('STANDARD','Standard promotion'),('BUY_50_REWARD_30_50','Buy two 50 ml, get 30/50 ml free'),('SINGLE_ITEM_VOUCHER','Single-product voucher'),('BUY_N_PERCENT_ONE','Buy N, discount one purchased unit')]
+    RULES=[('STANDARD','Standard promotion'),('BUY_50_REWARD_30_50','Buy two 50 or 100 ml, get eligible bottle free'),('SINGLE_ITEM_VOUCHER','Single-product voucher'),('BUY_N_PERCENT_ONE','Buy N, discount one purchased unit')]
     rule=models.CharField(max_length=32,choices=RULES,default='STANDARD')
     name=models.CharField(max_length=160)
     code=models.CharField(max_length=50)
