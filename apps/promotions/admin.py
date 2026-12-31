@@ -6,8 +6,13 @@ class OfferAdmin(admin.ModelAdmin):
     list_filter=('status','offer_type')
     search_fields=('name','code')
     filter_horizontal=('products','branches')
+    def get_readonly_fields(self,request,obj=None):
+        if obj and obj.redemption_set.exists():
+            return ('code','requires_coupon','organization')
+        return ()
 @admin.register(Redemption)
 class RedemptionAdmin(admin.ModelAdmin):
     list_display=('offer','invoice','discount','created_at')
     readonly_fields=('offer','invoice','discount','snapshot','organization')
     def has_add_permission(self,request):return False
+    def has_delete_permission(self,request,obj=None):return False

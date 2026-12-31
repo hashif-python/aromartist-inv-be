@@ -5,7 +5,7 @@ from django.db import transaction
 from rest_framework.exceptions import ValidationError,PermissionDenied
 from apps.accounts.permissions import has
 from . import models as m,services as s
-from .category_utils import material_type,packaging_type
+from .category_utils import material_type,packaging_type,active_ingredient
 
 def permit(user,*codes):
     if not any(has(user,c) for c in codes):raise PermissionDenied('This action is not permitted.')
@@ -27,7 +27,7 @@ def recipe(user,rows):
         material=s.owned(m.Material,row.get('materialId'),user);kind=material_type(material)
         percentage=s.D(row.get('percentage'),True)
         if material.pk in seen:raise ValidationError('Each ingredient can be selected only once.')
-        if material.status!='active' or material.unit!='ml' or kind not in {'Perfume Oil','Solvent'}:raise ValidationError(f'{material.name}: choose an active oil or solvent measured in ml.')
+        if not active_ingredient(material) or kind not in {'Perfume Oil','Solvent'}:raise ValidationError(f'{material.name}: choose an active oil or solvent measured in ml.')
         if percentage>100:raise ValidationError('Percentage cannot exceed 100%.')
         seen.add(material.pk);types.add(kind);total+=percentage
         normalized=dict(materialId=material.pk,percentage=str(percentage))
@@ -41,9 +41,78 @@ def recipe(user,rows):
     return result
 
 def suggested_name(user, rows, bottle, kind):
+    """Use the fragrance profiles in recipe order, never user-entered names."""
     names=[s.owned(m.Fragrance,r['fragranceId'],user).name for r in rows if r.get('fragranceId')]
     suffix=f" · {kind.replace('_',' ')} · {bottle.volumeMl.normalize():f} ml"
-    return ' + '.join(names)[:160-len(suffix)]+suffix
+    return ' + '.join(names)[:160-len(suffix)].rstrip()+suffix
+
+def available_product_name(user, base, instance=None):
+    qs=m.Product.objects.filter(organization=user.organization,directBlend=True)
+    if instance: qs=qs.exclude(pk=instance.pk)
+    name=base
+    counter=2
+    while qs.filter(name__iexact=name).exists():
+        suffix=f" ({counter})"
+        name=base[:160-len(suffix)].rstrip()+suffix
+        counter+=1
+    return name
+
+def formula_number(value):
+    if value is None: return ''
+    if not isinstance(value,str) or len(value.strip())>60:
+        raise ValidationError({'formulaNo':'Enter a formula number of at most 60 characters.'})
+    return value.strip()
+
+def resolve_product_form(user, data):
+    """Build the single-fragrance recipe from current master data.
+
+    Explicit recipes remain supported for customer blends and existing clients.
+    The automatic mode is only selected when the recipe key is omitted.
+    """
+    if 'recipe' in data:
+        return dict(data)
+    from .pricing import TYPES
+    fragrance=s.owned(m.Fragrance,data.get('fragranceId'),user)
+    oil=fragrance.perfumeOilId
+    if (fragrance.status!='active' or oil.organization_id!=user.organization_id
+            or not active_ingredient(oil) or material_type(oil)!='Perfume Oil'):
+        raise ValidationError({'fragranceId':'Choose an active fragrance linked to an active perfume oil measured in ml.'})
+    bottle=s.owned(m.BottleSize,data.get('bottleSizeId'),user)
+    kind=data.get('fragranceType')
+    if kind not in TYPES:
+        raise ValidationError({'fragranceType':'Select a configured fragrance type.'})
+    if bottle.status!='active' or not 0<bottle.volumeMl<=10000:
+        raise ValidationError({'bottleSizeId':'Choose an active bottle size.'})
+    entries=fragrance.pricesByType.get(kind,{})
+    if not isinstance(entries,dict) or not entries.get(bottle.pk):
+        raise ValidationError({'fragranceType':'This fragrance has no price for the selected bottle and type.'})
+    if data.get('solventId'):
+        solvent=s.owned(m.Material,data['solventId'],user)
+        if not active_ingredient(solvent) or material_type(solvent)!='Solvent':
+            raise ValidationError({'solventId':'Choose an active solvent measured in ml.'})
+    else:
+        candidates=[x for x in m.Material.objects.filter(organization=user.organization,status='active',unit='ml').select_related('categoryRef','subcategoryRef').order_by('name','pk') if active_ingredient(x) and material_type(x)=='Solvent']
+        solvent=next((x for x in candidates if 'alcohol' in x.name.lower()),candidates[0] if candidates else None)
+        if not solvent:
+            raise ValidationError({'solventId':'Configure an active solvent before creating products.'})
+    concentration=TYPES[kind][1]
+    return {**data,'recipe':[
+        {'fragranceId':fragrance.pk,'materialId':oil.pk,'percentage':str(concentration)},
+        {'materialId':solvent.pk,'percentage':str(100-concentration)},
+    ]}
+
+def formulation_preview(user, rows, bottle):
+    """A read-only summary of the same ingredients and packaging used on save."""
+    ingredients=[]
+    for row in rows:
+        material=s.owned(m.Material,row['materialId'],user)
+        percentage=Decimal(row['percentage'])
+        ingredients.append({**row,'name':material.name,'type':material_type(material),'unit':'ml',
+                            'quantity':(bottle.volumeMl*percentage/100).quantize(Decimal('.0001'),rounding=ROUND_HALF_UP)})
+    packaging=[{**row,'name':s.owned(m.Material,row['materialId'],user).name,'unit':'pcs'} for row in packaging_for(user,bottle)]
+    return dict(recipe=ingredients,packaging=packaging,fillVolumeMl=bottle.volumeMl,
+                oilPercentage=sum((Decimal(r['percentage']) for r in ingredients if r['type']=='Perfume Oil'),Decimal(0)),
+                totalPercentage=sum((Decimal(r['percentage']) for r in ingredients),Decimal(0)))
 
 @transaction.atomic
 def save_product(user,data,instance=None):
@@ -54,14 +123,15 @@ def save_product(user,data,instance=None):
         instance=m.Product.objects.select_for_update().get(pk=instance.pk)
         if not instance.directBlend:raise ValidationError('Legacy products are preserved; create a new recipe product.')
         if data.get('recipeRevision')!=instance.recipeRevision:raise ValidationError('Product changed. Reload before saving.')
-    name=str(data.get('name','')).strip();price=s.D(data.get('sellingPrice',0));volume=s.D(data.get('fillVolumeMl',instance.fillVolumeMl if instance else 1),True);minimum=Decimal(0)
-    if len(name)>160 or volume>10000 :raise ValidationError('Enter name, bottle volume up to 10000 ml and a positive selling price; minimum must not exceed selling price.')
+    data=resolve_product_form(user,data)
+    formula_no=formula_number(data.get('formulaNo',instance.formulaNo if instance else ''));price=s.D(data.get('sellingPrice',0));volume=s.D(data.get('fillVolumeMl',instance.fillVolumeMl if instance else 1),True);minimum=Decimal(0)
+    if volume>10000:raise ValidationError('Bottle volume must be up to 10000 ml.')
     rows=recipe(user,data.get('recipe'))
-    fragrance=None
-    fragrance_id=data.get('fragranceId',instance.fragranceId_id if instance else None)
-    if fragrance_id:
-        fragrance=s.owned(m.Fragrance,fragrance_id,user)
-        if fragrance.status!='active' and (not instance or instance.fragranceId_id!=fragrance.pk):raise ValidationError('Choose an active fragrance.')
+    # A direct product's primary fragrance must come from its validated recipe.
+    fragrance_id=next((row['fragranceId'] for row in rows if row.get('fragranceId')),None)
+    if data.get('fragranceId') and data['fragranceId']!=fragrance_id:
+        raise ValidationError({'fragranceId':'Primary fragrance must match the first fragrance in the formulation.'})
+    fragrance=s.owned(m.Fragrance,fragrance_id,user) if fragrance_id else None
     bottle_id=data.get('bottleSizeId',instance.bottleSizeRef_id if instance else None)
     bottle=None;packaging=[]
     if bottle_id:
@@ -82,15 +152,13 @@ def save_product(user,data,instance=None):
         if data.get('pricingToken') and data['pricingToken']!=calculated['token']:raise ValidationError('Pricing changed. Refresh price and review the result before saving.')
         price=calculated['price']
     elif not instance:raise ValidationError('Select a fragrance type for the product.')
-    if not name:
-        if not bottle or not fragrance_type:raise ValidationError('Enter a perfume name.')
-        base=suggested_name(user,rows,bottle,fragrance_type)
-        name=base;counter=2
-        while m.Product.objects.filter(organization=user.organization,directBlend=True,name__iexact=name).exclude(pk=instance.pk if instance else None).exists():
-            suffix=f" ({counter})";name=base[:160-len(suffix)]+suffix;counter+=1
-    duplicates=m.Product.objects.filter(organization=user.organization,directBlend=True,name__iexact=name)
-    if instance:duplicates=duplicates.exclude(pk=instance.pk)
-    if duplicates.exists():raise ValidationError('A perfume product with this name already exists. Use a distinct name for a customer-specific recipe.')
+    if bottle and fragrance_type and fragrance:
+        name=available_product_name(user,suggested_name(user,rows,bottle,fragrance_type),instance)
+    elif instance and not fragrance_type:
+        # Preserve the name of pre-existing untyped legacy products.
+        name=instance.name
+    else:
+        raise ValidationError('Select a fragrance profile, bottle size and fragrance type.')
     material_ids=[r['materialId'] for r in rows]+[r['materialId'] for r in packaging]
     costs={x.pk:x.currentCost for x in m.Material.objects.select_for_update().filter(organization=user.organization,pk__in=material_ids).order_by('pk')}
     raw_cost=sum((volume*Decimal(r['percentage'])/100).quantize(Decimal('.0001'),rounding=ROUND_HALF_UP)*costs[r['materialId']] for r in rows)
@@ -99,7 +167,7 @@ def save_product(user,data,instance=None):
     if price<=0 or minimum>price:raise ValidationError('Selling price must be positive and cover the automatically calculated ingredient and packaging cost.')
     status=data.get('status','active')
     if status not in {'active','inactive'}:raise ValidationError('Invalid status.')
-    values=dict(fragranceType=fragrance_type,pricingMode=data.get('pricingMode','auto') if fragrance_type else 'manual',pricingSnapshot=calculated['snapshot'] if calculated else {},bottleSizeRef=bottle,packagingRecipe=packaging,fragranceId=fragrance,name=name,directBlend=True,fillVolumeMl=volume,sellingPrice=price,minSellingPrice=minimum,recipe=rows,status=status,description=str(data.get('description',''))[:5000],category='Perfume')
+    values=dict(formulaNo=formula_no,fragranceFirst=bool(fragrance and bottle and fragrance_type),fragranceType=fragrance_type,pricingMode=data.get('pricingMode','auto') if fragrance_type else 'manual',pricingSnapshot=calculated['snapshot'] if calculated else {},bottleSizeRef=bottle,packagingRecipe=packaging,fragranceId=fragrance,name=name,directBlend=True,fillVolumeMl=volume,sellingPrice=price,minSellingPrice=minimum,recipe=rows,status=status,description=str(data.get('description',''))[:5000],category='Perfume')
     if instance:
         for k,v in values.items():setattr(instance,k,v)
         instance.recipeRevision+=1;instance.save();return instance
@@ -237,4 +305,4 @@ def product_data(product,user,branch=None):
     try:pricing=for_product(user,product)
     except ValidationError as error:
         pricing_error=str(error.detail);available=0;pricing=dict(price=product.sellingPrice,snapshot=product.pricingSnapshot,token='')
-    return s.json_num(dict(pricingError=pricing_error,fragranceType=product.fragranceType,pricingMode=product.pricingMode,pricing=pricing['snapshot'],pricingToken=pricing['token'],bottleSizeId=product.bottleSizeRef_id,packaging=packaging,id=product.pk,name=product.name,code=product.code,fragranceId=product.fragranceId_id,fragranceName=product.fragranceId.name if product.fragranceId_id else '',fillVolumeMl=product.fillVolumeMl,sellingPrice=pricing['price'],minSellingPrice=product.minSellingPrice,description=product.description,status=product.status,recipeRevision=product.recipeRevision,recipe=rows,available=available or 0))
+    return s.json_num(dict(pricingError=pricing_error,fragranceType=product.fragranceType,pricingMode=product.pricingMode,pricing=pricing['snapshot'],pricingToken=pricing['token'],bottleSizeId=product.bottleSizeRef_id,packaging=packaging,id=product.pk,name=product.name,code=product.code,formulaNo=product.formulaNo,fragranceId=product.fragranceId_id,fragranceName=product.fragranceId.name if product.fragranceId_id else '',fillVolumeMl=product.fillVolumeMl,sellingPrice=pricing['price'],minSellingPrice=product.minSellingPrice,description=product.description,status=product.status,recipeRevision=product.recipeRevision,recipe=rows,available=available or 0))

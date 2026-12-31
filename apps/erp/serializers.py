@@ -342,6 +342,14 @@ class ProductSerializer(TenantSerializer):
     variantsCount=serializers.SerializerMethodField()
     finishedStock=serializers.SerializerMethodField()
     availableStock=serializers.SerializerMethodField()
+    def validate(self,attrs):
+        attrs=super().validate(attrs)
+        if self.instance and self.instance.directBlend:
+            if 'name' in attrs and attrs['name']!=self.instance.name:
+                raise serializers.ValidationError({'name':'The product name is generated from the fragrance formulation.'})
+            if 'fragranceId' in attrs and attrs['fragranceId']!=self.instance.fragranceId:
+                raise serializers.ValidationError({'fragranceId':'Edit the product formulation to change its fragrance.'})
+        return attrs
     def get_availableStock(self,o):
         if hasattr(self,"_bulk_product_metrics"): return self._bulk_product_metrics[2].get(o.pk,0)
         if o.directBlend:

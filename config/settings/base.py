@@ -85,13 +85,20 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 CORS_ALLOWED_ORIGINS = os.environ.get(
     "CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
 ).split(",")
+from corsheaders.defaults import default_headers
+CORS_ALLOW_HEADERS = (*default_headers, "x-perfumosol-client")
 CORS_ALLOW_CREDENTIALS = True
 CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS
 SESSION_COOKIE_HTTPONLY = True
 JWT_COOKIE_SECURE = os.environ.get("JWT_COOKIE_SECURE", "0") == "1"
+JWT_COOKIE_SAMESITE = os.environ.get("JWT_COOKIE_SAMESITE", "Lax").capitalize()
+if JWT_COOKIE_SAMESITE not in ("Lax", "Strict", "None"):
+    raise ValueError("JWT_COOKIE_SAMESITE must be Lax, Strict or None")
+if JWT_COOKIE_SAMESITE == "None" and not JWT_COOKIE_SECURE:
+    raise ValueError("SameSite=None requires JWT_COOKIE_SECURE=1")
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
-        "rest_framework_simplejwt.authentication.JWTAuthentication"
+        "apps.accounts.cookie_auth.CookieJWTAuthentication"
     ],
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
@@ -110,7 +117,7 @@ SPECTACULAR_SETTINGS = {
     "TITLE": "PerfumASol ERP API",
     "VERSION": "1.0.0",
     "PREPROCESSING_HOOKS": ["apps.common.schema.canonical_only"],
-    "DESCRIPTION": "JWT protected ERP. Login sets an HttpOnly refresh cookie. Business totals and stock movements are calculated on the server.",
+    "DESCRIPTION": "JWT protected ERP. Login sets HttpOnly access and refresh cookies. Business totals and stock movements are calculated on the server.",
 }
 EMAIL_BACKEND = os.environ.get(
     "EMAIL_BACKEND", "django.core.mail.backends.console.EmailBackend"

@@ -3,6 +3,10 @@ from rest_framework import serializers
 from .models import PermissionAuditLog,Permission
 class UserAccessSerializer(serializers.Serializer):
  id=serializers.IntegerField(read_only=True)
+ is_superuser=serializers.BooleanField(read_only=True)
+ is_admin=serializers.BooleanField(read_only=True)
+ accountType=serializers.CharField(read_only=True)
+ canEdit=serializers.BooleanField(read_only=True)
  username=serializers.CharField(max_length=150)
  name=serializers.CharField(max_length=150,required=False)
  email=serializers.EmailField(required=False,allow_blank=True)

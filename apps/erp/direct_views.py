@@ -6,7 +6,7 @@ from drf_spectacular.utils import extend_schema
 from apps.accounts.models import Organization
 from apps.accounts.access import scoped_erp
 from . import models as m,services as s
-from .direct_perfume import permit,save_product,product_data,sale_branch,usage,requirements
+from .direct_perfume import permit,save_product,product_data,sale_branch,usage,requirements,suggested_name,available_product_name
 from .pricing import TYPES
 
 @extend_schema(exclude=True)
@@ -17,12 +17,25 @@ class PerfumeProducts(APIView):
         qs=m.Product.objects.filter(organization=request.user.organization,directBlend=True).order_by('name')
         if request.query_params.get('status') == 'active':qs=qs.filter(status='active')
         if pk:qs=qs.filter(pk=pk)
-        if request.query_params.get('search'):qs=qs.filter(name__icontains=request.query_params['search'][:120])
+        if request.query_params.get('search'):
+            from django.db.models import Q
+            query=request.query_params['search'][:120]
+            qs=qs.filter(Q(name__icontains=query)|Q(code__icontains=query)|Q(formulaNo__icontains=query)|Q(fragranceId__name__icontains=query))
+        # Preserve the existing lightweight unpaginated admin catalogue.
+        if not pk and request.query_params.get('catalogueSummary')=='1' and branch is None:
+            from .serializers import ProductSerializer
+            records=ProductSerializer(qs,many=True,context={'request':request}).data
+            return Response([dict(id=p['id'],name=p['name'],code=p['code'],formulaNo=p.get('formulaNo',''),fragranceName=p.get('fragranceName',''),fillVolumeMl=p['fillVolumeMl'],sellingPrice=p['sellingPrice'],status=p['status'],available=p['availableStock']) for p in records])
         # Offset pagination is opt-in to preserve existing web consumers.
         try:offset=int(request.query_params.get('offset',0));limit=int(request.query_params.get('limit',200))
         except (ValueError,TypeError):raise ValidationError('Invalid catalogue pagination.')
         if offset<0 or not 1<=limit<=200:raise ValidationError('Invalid catalogue pagination.')
-        values=[product_data(p,request.user,branch) for p in qs[offset:offset+limit]]
+        # Use the request-local cache; never share stock balances between requests.
+        token=s.POS_READ_CACHE.set((request.user,{},{}))
+        try:
+            values=[product_data(p,request.user,branch) for p in qs.select_related('fragranceId')[offset:offset+limit]]
+        finally:
+            s.POS_READ_CACHE.reset(token)
         if pk:
             if not values:raise ValidationError('Product was not found.')
             return Response(values[0])
@@ -37,13 +50,13 @@ class PerfumeProducts(APIView):
 @extend_schema(exclude=True)
 class BlendWorkspace(APIView):
     def get(self,request):
-        permit(request.user,'inventory.product.view','inventory.view','sales.invoice.checkout','sales.pos','pos.stock.view')
+        permit(request.user,'inventory.product.create','inventory.product.view','inventory.view','sales.invoice.checkout','sales.pos','pos.stock.view')
         branches=scoped_erp(m.Location.objects.filter(organization=request.user.organization,kind='Branch',status='active'),request.user)
-        materials=m.Material.objects.filter(organization=request.user.organization,status='active',unit='ml').select_related('categoryRef')
-        from .category_utils import material_type
-        fragrances=m.Fragrance.objects.filter(organization=request.user.organization,status='active').order_by('name')
+        materials=m.Material.objects.filter(organization=request.user.organization,status='active',unit='ml').select_related('categoryRef','subcategoryRef')
+        from .category_utils import material_type,active_ingredient
+        fragrances=m.Fragrance.objects.filter(organization=request.user.organization,status='active').select_related('perfumeOilId__categoryRef','perfumeOilId__subcategoryRef').order_by('name')
         bottles=m.BottleSize.objects.filter(organization=request.user.organization,status='active').order_by('volumeMl','name')
-        return Response(dict(fragrances=[dict(id=f.pk,name=f.name,perfumeOilId=f.perfumeOilId_id,pricesByType=f.pricesByType) for f in fragrances],fragranceTypes=[dict(code=k,name=v[0],minOil=v[1],maxOil=v[2]) for k,v in TYPES.items()],bottleSizes=[dict(id=b.pk,name=b.name,volumeMl=str(b.volumeMl),packaging=[dict(materialId=getattr(b,field+'_id'),name=getattr(b,field).name if getattr(b,field+'_id') else '',role=role) for role,field in [('Bottle','bottleMaterialRef'),('Cap','capMaterialRef'),('Pump / atomizer','pumpMaterialRef'),('Label','labelMaterialRef'),('Dip tube','dipTubeMaterialRef')] if getattr(b,field+'_id')],configured=bool(b.bottleMaterialRef_id and b.capMaterialRef_id and b.pumpMaterialRef_id and b.labelMaterialRef_id)) for b in bottles],branches=[dict(id=b.pk,name=b.name,code=b.code,isVirtual=b.isVirtual,physicalBranches=list(b.physicalBranches.values_list('pk',flat=True))) for b in branches],materials=[dict(id=x.pk,name=x.name,type=material_type(x),fragrancePrices=x.fragrancePrices) for x in materials if material_type(x) in {'Perfume Oil','Solvent'}]))
+        return Response(dict(fragrances=[dict(id=f.pk,name=f.name,code=f.code,perfumeOilId=f.perfumeOilId_id,oilName=f.perfumeOilId.name,pricesByType=f.pricesByType) for f in fragrances if f.perfumeOilId.organization_id==request.user.organization_id and active_ingredient(f.perfumeOilId) and material_type(f.perfumeOilId)=='Perfume Oil'],fragranceTypes=[dict(code=k,name=v[0],minOil=v[1],maxOil=v[2]) for k,v in TYPES.items()],bottleSizes=[dict(id=b.pk,name=b.name,volumeMl=str(b.volumeMl),packaging=[dict(materialId=getattr(b,field+'_id'),name=getattr(b,field).name if getattr(b,field+'_id') else '',role=role) for role,field in [('Bottle','bottleMaterialRef'),('Cap','capMaterialRef'),('Pump / atomizer','pumpMaterialRef'),('Label','labelMaterialRef'),('Dip tube','dipTubeMaterialRef')] if getattr(b,field+'_id')],configured=bool(b.bottleMaterialRef_id and b.capMaterialRef_id and b.pumpMaterialRef_id and b.labelMaterialRef_id)) for b in bottles],branches=[dict(id=b.pk,name=b.name,code=b.code,isVirtual=b.isVirtual,physicalBranches=list(b.physicalBranches.values_list('pk',flat=True))) for b in branches],materials=[dict(id=x.pk,name=x.name,type=material_type(x),fragrancePrices=x.fragrancePrices) for x in materials if active_ingredient(x) and material_type(x) in {'Perfume Oil','Solvent'}]))
 
 @extend_schema(exclude=True)
 class BlendQuote(APIView):
@@ -55,43 +68,56 @@ class BlendQuote(APIView):
         from collections import defaultdict
         from decimal import Decimal
         branch=sale_branch(request.user,request.data);cart=request.data.get('cart')
-        if not isinstance(cart,list) or not cart or len(cart)>100 or any(not isinstance(r,dict) or not r.get('productId') for r in cart):raise ValidationError('Add recipe products to the cart.')
-        products=prepare_lines(request.user,branch,cart,lock=False);requirements=defaultdict(lambda:Decimal(0));total=Decimal(0);entries=[]
-        for row in cart:
-            product=products[row['productId']];qty=s.integer(row.get('qty'));total+=product._pricing['price']*qty;entries.append(dict(productId=product.pk,qty=qty,rate=product._pricing['price']))
-            for required in product_requirements(product,qty):requirements[required['materialId']]+=required['quantity']
-        from apps.promotions.services import calculate
-        offer=calculate(request.user.organization,branch,entries,request.data.get("offerId"))
+        if not isinstance(cart,list) or not cart or len(cart)>100 or any(not isinstance(r,dict) for r in cart):raise ValidationError('Add products to the cart.')
+        blend=bool(cart[0].get('productId'))
+        if any(bool(r.get('productId'))!=blend for r in cart):raise ValidationError('Complete one cart type at a time.')
+        requirements=defaultdict(lambda:Decimal(0));total=Decimal(0);entries=[]
+        if blend:
+            products=prepare_lines(request.user,branch,cart,lock=False)
+            for row in cart:
+                product=products[row['productId']];qty=s.integer(row.get('qty'));rate=product._pricing['price'];total+=rate*qty
+                entries.append(dict(productId=product.pk,key=product.pk,qty=qty,rate=rate,minimum=product.minSellingPrice))
+                for required in product_requirements(product,qty):requirements[required['materialId']]+=required['quantity']
+            stock_location=perfume_stock_location(request.user,branch)
+        else:
+            stock_location=s.stock_location(request.user,branch)
+            seen=set()
+            for row in cart:
+                v=s.owned(m.Variant,row.get('id') or row.get('variantId'),request.user)
+                if v.status!='active' or v.productId.status!='active' or v.pk in seen:raise ValidationError('Invalid or duplicate finished product.')
+                seen.add(v.pk);qty=s.integer(row.get('qty'));disc=s.D(row.get('discount',0));base=v.sellingPrice*qty-disc
+                if base<0 or base/qty<v.minSellingPrice:raise ValidationError('Line discount breaches minimum selling price.')
+                stock=m.Stock.objects.filter(organization=request.user.organization,location=stock_location,variant=v).values_list('quantity',flat=True).first() or Decimal(0)
+                if stock<qty:raise ValidationError(f'Insufficient stock for {v.name}.')
+                total+=base
+                entries.append(dict(productId=v.productId_id,key=v.pk,qty=qty,rate=v.sellingPrice,lineTotal=base,minimum=v.minSellingPrice))
+        from apps.promotions.services import quote_promotions
+        offer,eligible_offers,selected=quote_promotions(request.user.organization,branch,entries,request.data.get('offerId'),request.data.get('couponCode'))
         promotion=offer['discount'] if offer else Decimal(0)
         manual=s.D(request.data.get('discount',0))
+        from apps.accounts.permissions import has
+        if not has(request.user,'*') and (manual or any(s.D(row.get('discount',0)) for row in cart)):
+            raise ValidationError('Manual discounts require administrator access.')
         if manual>total-promotion:raise ValidationError('Order discount exceeds subtotal after promotions.')
         payable=s.cash(total-promotion-manual)
-
-        stock_location=perfume_stock_location(request.user,branch)
-        stock_quantities=dict(
-            m.Stock.objects.filter(
-                organization=request.user.organization,
-                location=stock_location,
-                material_id__in=requirements.keys()
-            ).values_list('material_id','quantity')
-        )
+        # Match the posting service's remaining-price floor before confirming.
+        remaining=total-promotion;unallocated=manual
+        entries.sort(key=lambda item:(str(item['productId']),str(item['key'])))
+        for index,item in enumerate(entries):
+            net=item.get('lineTotal',item['rate']*item['qty'])-(offer['allocations'].get(str(item['key']),Decimal(0)) if offer else Decimal(0))
+            allocated=unallocated if index==len(entries)-1 else min(unallocated,net,s.cash(manual*net/remaining)) if remaining else Decimal(0)
+            unallocated-=allocated
+            if (net-allocated)/item['qty']<item['minimum']:raise ValidationError('Order discount breaches minimum selling price.')
+        stock_quantities=dict(m.Stock.objects.filter(organization=request.user.organization,location=stock_location,material_id__in=requirements.keys()).values_list('material_id','quantity'))
         missing_stock=[]
         for material_id,required_qty in requirements.items():
-            available=stock_quantities.get(material_id,Decimal(0))
-            if available<required_qty:
+            actual=stock_quantities.get(material_id,Decimal(0))
+            if actual<required_qty:
                 material=m.Material.objects.get(pk=material_id)
-                missing_stock.append(
-                    f"{material.name}: required {required_qty}, "
-                    f"available {available} {material.unit}"
-                )
-        if missing_stock:
-            raise ValidationError({
-                'detail':'Insufficient stock at '+stock_location.name,
-                'materials':missing_stock
-            })
-
+                missing_stock.append(f"{material.name}: required {required_qty}, available {actual} {material.unit}")
+        if missing_stock:raise ValidationError({'detail':'Insufficient stock at '+stock_location.name,'materials':missing_stock})
         taxes=s.tax_breakdown(payable,request.data)
-        return Response(s.json_num(dict(branchId=branch.pk,subtotal=s.cash(total),discount=promotion+manual,promotionDiscount=promotion,total=payable,taxTotal=taxes['tax'],**taxes,ingredients=[dict(materialId=k,name=m.Material.objects.get(pk=k).name,required=q,available=stock_quantities.get(k, Decimal(0)),unit=m.Material.objects.get(pk=k).unit) for k,q in sorted(requirements.items())])))
+        return Response(s.json_num(dict(branchId=branch.pk,subtotal=s.cash(total),discount=promotion+manual,promotionDiscount=promotion,eligibleOffers=eligible_offers,offer=selected,couponApplied=bool(selected and str(request.data.get("couponCode") or "").strip()),total=payable,taxTotal=taxes['tax'],**taxes,ingredients=[dict(materialId=k,name=m.Material.objects.get(pk=k).name,required=q,available=stock_quantities.get(k, Decimal(0)),unit=m.Material.objects.get(pk=k).unit) for k,q in sorted(requirements.items())])))
 
 @extend_schema(exclude=True)
 class BlendStatus(APIView):
@@ -112,5 +138,12 @@ class FragrancePricing(APIView):
         permit(request.user,'inventory.product.view','inventory.product.create','inventory.product.edit','sales.invoice.checkout','sales.pos')
         if request.data.get('branchId') or (request.user.branch_id and request.user.branch.isVirtual):sale_branch(request.user,request.data)
         from .pricing import calculate
-        result=calculate(request.user,request.data)
-        return Response(s.json_num(dict(sellingPrice=result['price'],pricing=result['snapshot'],pricingToken=result['token'])))
+        from .direct_perfume import resolve_product_form,recipe,formulation_preview
+        data=resolve_product_form(request.user,request.data)
+        rows=recipe(request.user,data.get('recipe'))
+        result=calculate(request.user,{**data,'recipe':rows},validate_recipe=False)
+        bottle=s.owned(m.BottleSize,data.get('bottleSizeId'),request.user)
+        instance=s.owned(m.Product,data['productId'],request.user) if data.get('productId') else None
+        name=available_product_name(request.user,suggested_name(request.user,rows,bottle,data['fragranceType']),instance)
+        summary=formulation_preview(request.user,rows,bottle)
+        return Response(s.json_num(dict(sellingPrice=result['price'],pricing=result['snapshot'],pricingToken=result['token'],suggestedName=name,**summary)))

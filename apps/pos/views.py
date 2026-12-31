@@ -66,17 +66,57 @@ def shift_summary(shift):
     outs=shift.movements.filter(kind='Out').aggregate(n=Sum('amount'))['n'] or s.ZERO
     return dict(id=shift.pk,register=shift.register.name,branchId=shift.register.branch_id,openedAt=shift.opened_at,closedAt=shift.closed_at,closingRequested=shift.closingRequested,closedBy=shift.closedBy_id,opening=shift.opening,cashSales=cash,nonCash=noncash,paymentTotals=methods,cashRefunds=refunds,cashIn=ins,cashOut=outs,expected=shift.expected if shift.closed_at else shift.opening+cash-refunds+ins-outs,counted=shift.counted,difference=shift.difference)
 
+def register_status(user, b, lock=False):
+    """One authoritative checkout preflight for the cashier's own shift."""
+    shifts=p.Shift.objects.filter(organization=user.organization,cashier=user,closed_at=None).select_related('register__branch')
+    if lock:
+        shifts=shifts.select_for_update()
+    shift=shifts.first()
+    can_open=has(user,'pos.register.open')
+    state='open_required';detail='Open your register shift before checkout.'
+    if shift:
+        if shift.register.branch_id!=b.pk:
+            state='other_branch';detail='Your register is open at '+shift.register.branch.name+'. Settle that session before opening another branch.'
+        elif shift.closingRequested:
+            state='approval_pending';detail='Register reconciliation is awaiting supervisor approval.'
+        elif timezone.localdate(shift.opened_at)!=timezone.localdate():
+            state='settlement_required';detail='Settle your previous-day register session before starting today’s sales.'
+        elif not shift.register.active:
+            state='register_inactive';detail='Your register is inactive. Settle it and open an active register.'
+        else:
+            state='ready';detail='Register is open for today.'
+    registers=[]
+    if can_open and not shift:
+        occupied=p.Shift.objects.filter(organization=user.organization,closed_at=None).values_list('register_id',flat=True)
+        registers=list(p.Register.objects.filter(organization=user.organization,branch=b,active=True).exclude(pk__in=occupied).order_by('name').values('id','name'))
+        if not registers:
+            state='no_register';detail='No free active register at this branch. Ask a supervisor to configure or settle a register.'
+    return dict(ready=state=='ready',state=state,detail=detail,canOpen=can_open,registers=registers,
+                businessDate=timezone.localdate(),shiftId=shift.pk if shift else None,
+                shiftBranchId=shift.register.branch_id if shift else None,
+                registerName=shift.register.name if shift else None),shift
+
+
+def draft_data(d):
+    return dict(id=d.pk,label=d.label,payload=d.payload,revision=d.revision,status=d.status)
+
+
 @extend_schema(exclude=True)
 class Login(APIView):
     permission_classes=[permissions.AllowAny];authentication_classes=[]
     throttle_classes=[ScopedRateThrottle];throttle_scope='login'
+    def get_authenticate_header(self,request): return 'Cookie'
     def post(self,request):
+        from apps.accounts.cookie_auth import check_origin,revoke_cookie,issue_refresh,session_metadata,set_session_cookies
+        check_origin(request)
+        if request.headers.get('X-Perfumosol-Client')!='mobile':raise PermissionDenied('Use the mobile sign-in endpoint.')
         user=authenticate(username=request.data.get('username'),password=request.data.get('password'))
         if not user or not user.organization_id:raise AuthenticationFailed('Invalid ERP username or password.')
         require(user,'pos.access','sales.pos','sales.invoice.checkout')
         if not user.is_superuser and not has(user,'*') and not user.employees.filter(organization=user.organization,status='active').exists():raise PermissionDenied('Link this active cashier account to an employee first.')
-        token=RefreshToken.for_user(user)
-        return Response(dict(access=str(token.access_token),refresh=str(token),user=ProfileSerializer(user).data))
+        revoke_cookie(request)
+        token=issue_refresh(user,mobile=True)
+        return set_session_cookies(Response(dict(user=ProfileSerializer(user).data,**session_metadata(token))),token,True)
 
 @extend_schema(exclude=True)
 class Mobile(APIView):
@@ -117,8 +157,22 @@ class Mobile(APIView):
             return Response(s.json_num(dict(timezone=settings.TIME_ZONE,businessDate=timezone.localdate(),paymentMethods=METHODS+['Split'],permissions=ProfileSerializer(u).data['permissions'],branches=[dict(id=b.pk,name=b.name,warehouse=b.warehouse_id,warehouseName=b.warehouse.name if b.warehouse else None,salesLocation=b.pk) for b in branches(u).select_related('warehouse')])))
         b=branch(u,request.query_params.get('branchId'))
         search=request.query_params.get('search','').strip()[:120]
+        if section=='register-status':
+            require(u,'sales.invoice.checkout','sales.pos')
+            state,_=register_status(u,b)
+            return Response(s.json_num(state))
         if section in ['products','stock']:
             require(u,'pos.stock.view','inventory.stock.view')
+            if section == 'stock' and request.query_params.get('kind'):
+                from .stock_catalogue import stock_page
+                # Respect the selected stock permission scope, not a broader unrelated role.
+                key = 'pos.stock.view' if has(u,'pos.stock.view') else 'inventory.stock.view'
+                token = permission_context.set(key)
+                try:
+                    s.enforce_location(u,b)
+                    return Response(stock_page(u,b,request.query_params))
+                finally:
+                    permission_context.reset(token)
             qs=e.Variant.objects.filter(organization=u.organization,status='active',productId__status='active').select_related('productId__fragranceId','bottleSizeId','concentrationId')
             if search:qs=qs.filter(Q(productId__name__icontains=search)|Q(sku__icontains=search)|Q(barcode__icontains=search)|Q(productId__fragranceId__name__icontains=search)|Q(bottleSizeId__name__icontains=search))
             if request.query_params.get('ids'):qs=qs.filter(pk__in=request.query_params['ids'].split(',')[:100])
@@ -203,6 +257,30 @@ class Mobile(APIView):
                 d.payload=payload;d.label=str(data.get('label','Held sale'))[:100]
             if pk:d.revision+=1
             d.save();return Response(s.json_num(dict(id=d.pk,label=d.label,payload=d.payload,revision=d.revision,status=d.status)),status=200 if pk else 201)
+        if section=='checkout-recovery':
+            require(u,'sales.invoice.checkout','sales.pos')
+            key=data.get('checkoutKey')
+            draft_id=data.get('draftId')
+            if not isinstance(key,str) or not 8<=len(key)<=64 or not isinstance(draft_id,str) or not draft_id:
+                raise ValidationError('Original checkout key and draft are required.')
+            # Mobile POST acquires the organization lock before entering this method.
+            # Resolve committed sales before releasing the cart; otherwise fence out
+            # any delayed original checkout by increasing its saved draft revision.
+            d=p.Draft.objects.select_for_update().filter(organization=u.organization,cashier=u,branch=b,pk=draft_id).first()
+            if not d:
+                raise PermissionDenied('The original sale draft was not found in this branch.')
+            inv=e.Invoice.objects.filter(organization=u.organization,checkoutKey=key).first()
+            if inv:
+                if inv.salesperson_id!=u.pk or inv.branch_id!=b.pk or d.invoice_id!=inv.pk:
+                    raise PermissionDenied('The checkout key does not match this draft.')
+                return Response(s.json_num(dict(outcome='posted',invoice=receipt(inv),draft=draft_data(d))))
+            if d.status!='Draft' or d.invoice_id:
+                raise ValidationError('The draft has been finalized or cancelled. Ask a supervisor to review before retrying.')
+            require(u,'pos.order.edit_draft')
+            d.revision+=1
+            d.save(update_fields=['revision','updated_at'])
+            customer=e.Customer.objects.filter(organization=u.organization,pk=d.payload.get('customerId')).values('id','name','mobile','email','address').first()
+            return Response(s.json_num(dict(outcome='restored',invoice=None,draft=draft_data(d),customer=customer)))
         if section=='checkout':
             require(u,'sales.invoice.checkout','sales.pos')
             if not b.warehouse_id or b.warehouse.status!='active':raise ValidationError('Configure an active warehouse for this branch before checkout.')
@@ -212,9 +290,9 @@ class Mobile(APIView):
             if not isinstance(data.get('cart'),list) or len(data['cart'])>100 or any(not isinstance(row,dict) for row in data['cart']):raise ValidationError('Invalid cart.')
             if s.D(data.get('discount',0)) or any(s.D(row.get('discount',0)) for row in data['cart']):require(u,'pos.discount.apply')
             existing=e.Invoice.objects.filter(organization=u.organization,checkoutKey=key).first()
-            shift=p.Shift.objects.select_for_update().filter(cashier=u,register__branch=b,closed_at=None).first()
-            if shift and shift.closingRequested and not existing:raise ValidationError('Register reconciliation is awaiting supervisor approval.')
-            if not shift and not existing:raise ValidationError('Open your register shift before checkout.')
+            state,shift=register_status(u,b,lock=True)
+            if not existing and not state['ready']:
+                raise ValidationError({'code':state['state'],'detail':state['detail']})
             draft=p.Draft.objects.select_for_update().filter(pk=data.get('draftId'),cashier=u,branch=b).first() if data.get('draftId') else None
             if data.get('draftId') and (not draft or (draft.status!='Draft' and not (existing and draft.invoice_id==existing.pk))):raise ValidationError('Draft is unavailable or finalized.')
             if draft and draft.status=='Draft' and data.get('revision')!=draft.revision:raise ValidationError('Draft changed. Reload before checkout.')

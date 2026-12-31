@@ -16,11 +16,22 @@ class Offer(TenantModel):
     discount_amount=money()
     repeatable=models.BooleanField(default=True)
     automatic=models.BooleanField(default=True)
+    requires_coupon=models.BooleanField(default=False)
+    redemption_limit=models.PositiveIntegerField(default=0,help_text="0 means unlimited")
     priority=models.IntegerField(default=0)
     products=models.ManyToManyField(Product,blank=True,related_name='offers')
     branches=models.ManyToManyField(Location,blank=True,related_name='offers')
     class Meta:
-        constraints=[models.UniqueConstraint(fields=['organization','code'],name='promotion_code_org')]
+        constraints=[
+            models.UniqueConstraint(fields=['organization','code'],name='promotion_code_org'),
+            models.CheckConstraint(condition=(
+                models.Q(requires_coupon=False) |
+                models.Q(offer_type='FIXED_DISCOUNT',redemption_limit=1,automatic=False,repeatable=False,discount_percentage=0)
+            ),name='promotion_coupon_fixed_single'),
+            models.CheckConstraint(condition=(
+                models.Q(requires_coupon=False) | ~models.Q(status='active') | models.Q(discount_amount__gt=0)
+            ),name='promotion_active_coupon_positive'),
+        ]
     def __str__(self): return self.name
 
 class Redemption(TenantModel):

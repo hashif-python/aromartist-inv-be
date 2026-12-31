@@ -48,10 +48,10 @@ class ResetConfirmSerializer(serializers.Serializer):
     newPassword=serializers.CharField(write_only=True)
 
 class LogoutSerializer(serializers.Serializer):
-    refresh=serializers.CharField(required=False)
+    pass
 
-class LoginResponseSerializer(serializers.Serializer):
-    access=serializers.CharField()
-    user=ProfileSerializer()
 class AccessResponseSerializer(serializers.Serializer):
-    access=serializers.CharField()
+    sessionExpiresAt=serializers.DateTimeField()
+    businessDate=serializers.DateField()
+class LoginResponseSerializer(AccessResponseSerializer):
+    user=ProfileSerializer()

@@ -28,7 +28,7 @@ class StoreResetTests(TestCase):
   self.assertEqual(m.Location.objects.filter(kind='Branch').count(),1);self.assertEqual(m.Location.objects.filter(kind='Warehouse').count(),1)
   self.assertEqual(self.org.defaultWarehouse.ownerBranch_id,self.org.defaultBranch_id);self.assertEqual(self.org.defaultBranch.warehouse_id,self.org.defaultWarehouse_id)
   for model in [m.Product,m.Variant,m.Fragrance,m.Formula,m.MaterialCategory,m.Material,m.Stock,m.Movement,m.Invoice,m.InvoiceLine,m.Supplier,m.Customer,Employee]:self.assertEqual(model.objects.count(),0,model.__name__)
-  self.api.force_authenticate(None);r=self.api.post('/api/v1/auth/login/',dict(username=self.user.username,password='Strong-test-238!'),format='json');self.assertEqual(r.status_code,200,r.data);self.assertTrue(r.data['user']['storeSetup']['singleLocationMode'])
+  self.api.force_authenticate(None);r=self.api.post('/api/v1/auth/login/',dict(username=self.user.username,password='Strong-test-238!'),format='json',HTTP_X_PERFUMOSOL_CLIENT='web');self.assertEqual(r.status_code,200,r.data);self.assertTrue(r.data['user']['storeSetup']['singleLocationMode'])
  def test_wrong_confirmation_and_non_admin_abort(self):
   before=m.Material.objects.count()
   with self.assertRaises(CommandError):call_command('reset_single_store',username=self.user.username,confirm_reset='NO',stdout=StringIO())

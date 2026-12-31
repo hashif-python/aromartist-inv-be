@@ -173,3 +173,17 @@ class DirectPerfumeTests(TestCase):
   from django.db import connection
   import_module('apps.erp.migrations.0020_classify_existing_packaging').classify(apps,SimpleNamespace(connection=connection))
   old_cap.refresh_from_db();self.assertEqual(old_cap.packagingType,'Cap')
+
+ def test_creator_only_can_open_recipe_workspace(self):
+  from apps.accounts.models import Role,UserRoleAssignment
+  creator=get_user_model().objects.create_user(username='creator-only',organization=self.org,role='staff',branch=self.br)
+  role=Role.objects.create(organization=self.org,name='Product Creator',permissions=['inventory.product.create'],scope='branches')
+  UserRoleAssignment.objects.create(user=creator,role=role)
+  self.api.force_authenticate(creator)
+  response=self.api.get('/api/v1/perfume-workspace/')
+  self.assertEqual(response.status_code,200,response.data)
+  self.assertIn('fragrances',response.data)
+  self.assertEqual({str(row['id']) for row in response.data['branches']},{str(self.br.pk)})
+  role.permissions=[];role.save(update_fields=['permissions'])
+  denied=self.api.get('/api/v1/perfume-workspace/')
+  self.assertEqual(denied.status_code,403,denied.data)

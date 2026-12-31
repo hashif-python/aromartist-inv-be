@@ -27,6 +27,8 @@ def check_branches(actor,ids):
 @transaction.atomic
 def _provision_user(request,data,employee=None,existing=None):
  actor=request.user
+ if existing and existing.is_superuser:raise PermissionDenied('This protected administrator is managed in Django admin.')
+ if existing and '*' in effective_permissions(existing) and not has(actor,'*'):raise PermissionDenied('Only an administrator can manage another administrator.')
  from .models import Organization
  Organization.objects.select_for_update().get(pk=actor.organization_id)
  if employee:
@@ -55,7 +57,6 @@ def _provision_user(request,data,employee=None,existing=None):
  branches=list(check_branches(actor,data.get('branches',[])))
  if any(role.scope=='branches' for role in roles) and not branches:raise ValidationError('Assign branches for branch-scoped access.')
  if employee and employee.organization_id!=actor.organization_id:raise ValidationError('Employee is outside your organization.')
- if existing and existing.is_superuser:raise PermissionDenied('Platform administrators are managed in Django admin.')
  if existing and existing.pk==actor.pk:raise PermissionDenied('You cannot change your own roles or activation through this interface.')
  if existing and scope(actor)!='organization':
   assigned=set(existing.branchAssignments.values_list('branch_id',flat=True))
@@ -133,17 +134,22 @@ class UserViewSet(viewsets.ViewSet):
  serializer_class=UserAccessSerializer
  permission_classes=[AccessPermission];required_permission='access.users.manage'
  def qs(self):
-  qs=User.objects.filter(organization=self.request.user.organization,is_superuser=False)
+  qs=User.objects.filter(organization=self.request.user.organization)
+  # Expose existing tenant administrators only to another full administrator.
+  # The Django superuser flag remains protected and is never assigned in ERP.
+  if not has(self.request.user,'*'):qs=qs.filter(is_superuser=False)
   if scope(self.request.user)!='organization':qs=qs.filter(branchAssignments__branch_id__in=location_ids(self.request.user)).distinct()
-  return qs
+  return qs.order_by('-is_superuser','username')
  def data(self,user):
   employee=user.employees.first()
-  return {'employee':employee.pk if employee else None,'employeeName':employee.name if employee else '','id':user.pk,'username':user.username,'name':employee.name if employee else user.first_name,'email':employee.email if employee else user.email,'phone':employee.phone if employee else user.phone,'is_active':user.is_active,'roles':list(user.roleAssignments.values_list('role_id',flat=True)),'branches':list(user.branchAssignments.values_list('branch_id',flat=True)),'permissions':effective_permissions(user),'scope':scope(user)}
+  admin='*' in effective_permissions(user) or user.is_superuser
+  return {'is_superuser':user.is_superuser,'is_admin':admin,'accountType':'Admin' if admin else 'User','canEdit':not user.is_superuser and user.pk!=self.request.user.pk and (not admin or has(self.request.user,'*')),'employee':employee.pk if employee else None,'employeeName':employee.name if employee else '','id':user.pk,'username':user.username,'name':employee.name if employee else user.first_name,'email':employee.email if employee else user.email,'phone':employee.phone if employee else user.phone,'is_active':user.is_active,'roles':list(user.roleAssignments.values_list('role_id',flat=True)),'branches':list(user.branchAssignments.values_list('branch_id',flat=True)),'permissions':effective_permissions(user),'scope':scope(user)}
  def list(self,request):return Response([self.data(u) for u in self.qs()])
  def retrieve(self,request,pk=None):
   from django.shortcuts import get_object_or_404
   return Response(self.data(get_object_or_404(self.qs(),pk=pk)))
  def create(self,request):
+  if {'is_superuser','is_staff'}&set(request.data):raise PermissionDenied('Platform privileges cannot be assigned through User Management.')
   employee=None
   if request.data.get('employee'):
    from apps.hrms.models import Employee
@@ -153,7 +159,10 @@ class UserViewSet(viewsets.ViewSet):
   return Response(self.data(provision_user(request,request.data,employee)),status=201)
  def partial_update(self,request,pk=None):
   from django.shortcuts import get_object_or_404
-  user=get_object_or_404(self.qs(),pk=pk);data={**self.data(user),**request.data};employee=None
+  user=get_object_or_404(self.qs(),pk=pk)
+  if user.is_superuser:raise PermissionDenied('This protected administrator is managed in Django admin.')
+  if {'is_superuser','is_staff'}&set(request.data):raise PermissionDenied('Platform privileges cannot be changed through User Management.')
+  data={**self.data(user),**request.data};employee=None
   if request.data.get('employee'):
    from apps.hrms.models import Employee
    from .access import employee_ids

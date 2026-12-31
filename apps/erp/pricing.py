@@ -6,7 +6,7 @@ import hashlib,json
 from rest_framework.exceptions import ValidationError
 from . import models as m,services as s
 from .category_utils import material_type
-TYPES={'PARFUM':('Parfum / Extrait de Parfum',40,40),'EDP':('Eau de Parfum (EDP)',20,20),'EDT':('Eau de Toilette (EDT)',15,15),'EDC':('Eau de Cologne (EDC)',5,5),'EAU_FRAICHE':('Eau Fraiche',3,3)}
+TYPES={'PARFUM':('Parfum / Extrait de Parfum',40,40),'EDP':('Eau de Parfum (EDP)',20,20),'EDT':('Eau de Toilette (EDT)',15,15),'EDC':('Eau de Cologne (EDC)',5,5),'EAU_FRAICHE':('Eau Fraiche',3,3),'EDA':('EDA (Aroma Special)',50,50)}
 
 def prices(values):
     if not isinstance(values,dict) or any(k not in TYPES for k in values):raise ValidationError('Use the supported fragrance type codes for prices.')
@@ -31,7 +31,7 @@ def bottle_prices(values, organization):
 
 def calculate(user,data,validate_recipe=True,lock=False):
     kind=data.get('fragranceType')
-    if kind not in TYPES:raise ValidationError('Select Parfum, EDP, EDT, EDC or Eau Fraiche.')
+    if kind not in TYPES:raise ValidationError('Select Parfum, EDP, EDT, EDC, Eau Fraiche or EDA (Aroma Special).')
     bottle=s.owned(m.BottleSize,data.get('bottleSizeId'),user)
     if lock:bottle=m.BottleSize.objects.select_for_update().get(pk=bottle.pk)
     if bottle.status!='active':raise ValidationError('Select an active bottle package.')

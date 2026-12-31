@@ -164,9 +164,10 @@ class FormulaLine(TenantModel):
     class Meta: constraints=[models.UniqueConstraint(fields=['formula','material'],name='formula_material')]
 
 class Product(Master):
+    formulaNo=models.CharField(max_length=60,blank=True,default="")
     blendConfig=models.JSONField(blank=True,default=dict)
     fragranceFirst=models.BooleanField(default=False)
-    fragranceType=models.CharField(max_length=20,blank=True,default="",choices=[("PARFUM","Parfum / Extrait"),("EDP","Eau de Parfum"),("EDT","Eau de Toilette"),("EDC","Eau de Cologne"),("EAU_FRAICHE","Eau Fraiche")])
+    fragranceType=models.CharField(max_length=20,blank=True,default="",choices=[("PARFUM","Parfum / Extrait"),("EDP","Eau de Parfum"),("EDT","Eau de Toilette"),("EDC","Eau de Cologne"),("EAU_FRAICHE","Eau Fraiche"),("EDA","EDA (Aroma Special)")])
     pricingMode=models.CharField(max_length=10,default="manual",choices=[("auto","Automatic"),("override","Override"),("manual","Legacy manual")])
     pricingSnapshot=models.JSONField(default=dict,blank=True)
     bottleSizeRef=relation(BottleSize,null=True,blank=True,related_name="directProducts")

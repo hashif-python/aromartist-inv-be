@@ -17,62 +17,45 @@ from rest_framework_simplejwt.utils import get_md5_hash_password
 from rest_framework_simplejwt.settings import api_settings
 from .serializers import *
 
-def cookie(response,token):
-    response.set_cookie('perfumosol_refresh',str(token),max_age=86400,httponly=True,secure=settings.JWT_COOKIE_SECURE,samesite='Strict',path='/api/')
-    return response
-
-def check_origin(request):
-    if request.headers.get('Origin') not in settings.CORS_ALLOWED_ORIGINS:
-        raise PermissionDenied('Cookie authentication requires an allowed frontend Origin.')
+from .cookie_auth import (check_origin,revoke_cookie,issue_refresh,read_refresh,
+    set_session_cookies,session_metadata,clear_session_cookies)
 
 class Login(generics.GenericAPIView):
-    def get_authenticate_header(self,request): return "Bearer"
+    def get_authenticate_header(self,request): return "Cookie"
     serializer_class=LoginSerializer
     permission_classes=[permissions.AllowAny]
     authentication_classes=[]
     throttle_classes=[ScopedRateThrottle];throttle_scope='login'
     @extend_schema(responses=LoginResponseSerializer)
     def post(self,request):
+        check_origin(request)
+        if request.headers.get('X-Perfumosol-Client')!='web':raise PermissionDenied('Use the appropriate sign-in endpoint.')
         s=self.get_serializer(data=request.data);s.is_valid(raise_exception=True)
         u=authenticate(username=s.validated_data['username'],password=s.validated_data['password'])
         if not u or not u.organization_id: raise AuthenticationFailed('Invalid credentials or missing organization assignment.')
-        t=RefreshToken.for_user(u)
-        return cookie(Response({'access':str(t.access_token),'user':ProfileSerializer(u).data}),t)
+        revoke_cookie(request)
+        t=issue_refresh(u,mobile=False)
+        return set_session_cookies(Response({'user':ProfileSerializer(u).data,**session_metadata(t)}),t,True)
 
 class Refresh(generics.GenericAPIView):
-    def get_authenticate_header(self,request): return "Bearer"
-    serializer_class=TokenRefreshSerializer
+    def get_authenticate_header(self,request): return "Cookie"
+    serializer_class=LogoutSerializer
     permission_classes=[permissions.AllowAny]
     authentication_classes=[]
     @extend_schema(responses=AccessResponseSerializer)
     def post(self,request):
-        token=request.data.get('refresh')
-        if not token:
-            check_origin(request);token=request.COOKIES.get('perfumosol_refresh')
-        try:
-            parsed=RefreshToken(token)
-            user=get_user_model().objects.get(pk=parsed[api_settings.USER_ID_CLAIM],is_active=True)
-            if parsed.get(api_settings.REVOKE_TOKEN_CLAIM)!=get_md5_hash_password(user.password): raise AuthenticationFailed('Password changed. Sign in again.')
-        except (TokenError, get_user_model().DoesNotExist, KeyError, TypeError): raise AuthenticationFailed('Invalid or expired refresh token.')
-        s=self.get_serializer(data={'refresh':token})
-        try: s.is_valid(raise_exception=True)
-        except TokenError as exc: raise InvalidToken(str(exc))
-        data=s.validated_data.copy();new=data.pop('refresh',None)
-        res=Response(data)
-        return cookie(res,new) if new else res
+        check_origin(request)
+        t,_=read_refresh(request)
+        return set_session_cookies(Response(session_metadata(t)),t)
 
 class Logout(generics.GenericAPIView):
     serializer_class=LogoutSerializer
     permission_classes=[permissions.AllowAny]
     authentication_classes=[]
     def post(self,request):
-        token=request.data.get('refresh')
-        if not token and request.COOKIES.get('perfumosol_refresh'):
-            check_origin(request);token=request.COOKIES['perfumosol_refresh']
-        if token:
-            try: RefreshToken(token).blacklist()
-            except TokenError: pass
-        res=Response({'detail':'Logged out.'});res.delete_cookie('perfumosol_refresh',path='/api/',samesite='Strict');return res
+        check_origin(request)
+        revoke_cookie(request)
+        return clear_session_cookies(Response({'detail':'Logged out.'}))
 
 class Profile(generics.RetrieveUpdateAPIView):
     serializer_class=ProfileSerializer

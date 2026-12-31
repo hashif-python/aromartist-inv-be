@@ -12,7 +12,7 @@ class MobilePOS(TestCase):
  sale=fixtures.Workflows.sale
  post=fixtures.Workflows.post
  def setUp(self):
-  fixtures.Workflows.setUp(self);self.br.warehouse=self.wh;self.br.save()
+  fixtures.Workflows.setUp(self);self.api.credentials(HTTP_X_PERFUMOSOL_CLIENT='mobile');self.br.warehouse=self.wh;self.br.save()
   self.reg=Register.objects.create(organization=self.org,branch=self.br,name='Till')
   self.cashier=get_user_model().objects.create_user(username='mobile_cashier',password='Strong-POS-582!',organization=self.org,role='staff',branch=self.br)
   designation=Designation.objects.create(organization=self.org,name='Cashier')
@@ -27,7 +27,13 @@ class MobilePOS(TestCase):
  def checkout(self,key='mobile-test-key',qty=1,**kwargs):return self.mobile('checkout',{'cart':[{'id':self.v.pk,'qty':qty}],'paymentMethod':'Cash','checkoutKey':key,**kwargs},201)
  def test_mobile_login_refresh(self):
   self.api.force_authenticate(None);r=self.mobile('login',{'username':'mobile_cashier','password':'Strong-POS-582!'})
-  self.assertIn('refresh',r);r=self.api.post('/api/v1/auth/token/refresh/',{'refresh':r['refresh']},format='json');self.assertEqual(r.status_code,200)
+  self.assertNotIn('refresh',r);self.assertNotIn('access',r);self.assertTrue(self.api.cookies['perfumosol_refresh']['httponly']);r=self.api.post('/api/v1/auth/token/refresh/',{},format='json');self.assertEqual(r.status_code,200)
+  from unittest.mock import patch
+  from datetime import timedelta
+  from django.utils import timezone
+  tomorrow=timezone.localdate()+timedelta(days=1)
+  with patch('apps.accounts.cookie_auth.timezone.localdate',return_value=tomorrow):
+   self.assertEqual(self.api.get('/api/v1/auth/me/').status_code,401);self.assertEqual(self.api.post('/api/v1/auth/token/refresh/',{},format='json').status_code,401)
  def test_unlinked_cashier_denied(self):
   self.cashier.employees.update(user=None);self.api.force_authenticate(None);self.mobile('login',{'username':'mobile_cashier','password':'Strong-POS-582!'},403)
  def test_stock_redaction_scope(self):
@@ -79,7 +85,7 @@ from apps.erp import models as erp
 @skipUnless(connection.vendor=='postgresql','PostgreSQL row locks require PostgreSQL')
 class MobileConcurrency(TransactionTestCase):
  def setUp(self):
-  fixtures.Workflows.setUp(self);self.br.warehouse=self.wh;self.br.save()
+  fixtures.Workflows.setUp(self);self.api.credentials(HTTP_X_PERFUMOSOL_CLIENT='mobile');self.br.warehouse=self.wh;self.br.save()
   register=Register.objects.create(organization=self.org,branch=self.br,name='Till');Shift.objects.create(organization=self.org,register=register,cashier=self.user,opening=0)
   self.second=get_user_model().objects.create_user(username='second_operator',organization=self.org,role='owner')
   second_register=Register.objects.create(organization=self.org,branch=self.br,name='Till 2');Shift.objects.create(organization=self.org,register=second_register,cashier=self.second,opening=0)

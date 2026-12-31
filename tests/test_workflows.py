@@ -13,7 +13,7 @@ class Workflows(TestCase):
   def create(model,**kw): return model.objects.create(organization=self.org,**kw)
   self.wh=create(m.Location,name='Warehouse',code='WH',kind='Warehouse');self.br=create(m.Location,name='Branch',code='BR',kind='Branch');self.br2=create(m.Location,name='Other branch',code='BR2',kind='Branch')
   self.user=get_user_model().objects.create_user(username='owner',password='Strong-test-238!',organization=self.org,role='owner',branch=self.br,warehouse=self.wh,email='owner@example.com')
-  self.api=APIClient();self.api.force_authenticate(self.user)
+  self.api=APIClient();self.api.credentials(HTTP_X_PERFUMOSOL_CLIENT='web');self.api.force_authenticate(self.user)
   self.sup=create(m.Supplier,name='Supplier',code='SUP')
   self.oil=create(m.Material,name='Oil',code='OIL',category='Perfume Oil',unit='ml',currentCost=8,minStock=20)
   self.sol=create(m.Material,name='Solvent',code='SOL',category='Solvent',unit='ml',currentCost=Decimal('.5'));self.bot=create(m.Material,name='Bottle',code='BOT',category='Bottle',unit='pcs',currentCost=22)
@@ -47,9 +47,11 @@ class Workflows(TestCase):
   self.api.force_authenticate(None);self.post('auth/login/',{'username':'owner','password':'Strong-test-238!'},200);old=self.api.cookies['perfumosol_refresh'].value
   self.assertEqual(self.api.post('/api/v1/auth/token/refresh/',{},format='json',HTTP_ORIGIN='https://bad.example').status_code,403)
   r=self.api.post('/api/v1/auth/token/refresh/',{},format='json',HTTP_ORIGIN='http://localhost:5173');self.assertEqual(r.status_code,200);self.assertEqual(old,self.api.cookies['perfumosol_refresh'].value)
-  self.post('auth/token/refresh/',{'refresh':old},200)
-  self.assertEqual(self.api.post('/api/v1/auth/logout/',{},format='json',HTTP_ORIGIN='http://localhost:5173').status_code,200)
   self.post('auth/token/refresh/',{'refresh':old},401)
+  old_access=self.api.cookies['perfumosol_access'].value
+  self.assertEqual(self.api.post('/api/v1/auth/logout/',{},format='json',HTTP_ORIGIN='http://localhost:5173').status_code,200)
+  self.api.cookies['perfumosol_refresh']=old;self.post('auth/token/refresh/',{},401)
+  self.api.cookies['perfumosol_access']=old_access;self.assertEqual(self.api.get('/api/v1/auth/me/').status_code,401)
  def test_profile_password(self):
   r=self.api.patch('/api/v1/auth/profile/',{'name':'Hashif','bio':'Owner'},format='json');self.assertEqual(r.status_code,200)
   self.user.refresh_from_db();self.assertEqual(self.user.first_name,'Hashif');self.assertEqual(self.api.patch('/api/v1/auth/profile/',{'role':'owner'},format='json').status_code,400)
@@ -146,7 +148,7 @@ class Workflows(TestCase):
   self.api.force_authenticate(None);self.post('auth/login/',{'username':'owner','password':'Strong-test-238!'},200)
   refresh=self.api.cookies['perfumosol_refresh'].value
   self.user.set_password('New-password-998!');self.user.save()
-  self.post('auth/token/refresh/',{'refresh':refresh},401)
+  self.post('auth/token/refresh/',{},401)
  def test_all_master_crud_roundtrips(self):
   resources=[('branches/',{'name':'Test branch','code':'TBR','warehouse':self.wh.pk}),('suppliers/',{'name':'Test supplier','code':'TSUP'}),('customers/',{'name':'Test customer','mobile':'99887766'}),('inventory/raw-materials/',{'name':'Test cap','code':'TCAP','category':'Cap','unit':'pcs','currentCost':1,'minStock':2}),('fragrances/',{'name':'Test fragrance','code':'TFR','perfumeOilId':self.oil.pk}),('concentrations/',{'name':'Test concentration','code':'TC','oilPercentage':25}),('bottle-sizes/',{'name':'Test size','volumeMl':30,'bottleMaterialRef':self.bot.pk}),('products/',{'name':'Test product','code':'TPROD'})]
   for url,payload in resources:
@@ -203,3 +205,30 @@ class Workflows(TestCase):
   self.assertEqual(first['id'],second['id']);self.assertEqual(m.Invoice.objects.count(),1);self.assertEqual(self.balance(self.v,self.br),19)
   self.assertEqual(m.Movement.objects.filter(reference=first['invoiceNumber']).count(),1)
   self.post('sales/pos/checkout/',{**payload,'cart':[{'id':self.v.pk,'qty':2}]},400)
+
+ def test_coupon_only_eligibility_and_redemption(self):
+  from apps.promotions.models import Redemption
+  payload=dict(name='Welcome coupon',code='',requires_coupon=True,offer_type='FIXED_DISCOUNT',discount_amount=50,status='active',redemption_limit=1,automatic=False,repeatable=False,products=[self.prod.pk],branches=[self.br.pk])
+  # Invalid rules cannot be introduced through the API.
+  for changes in (dict(offer_type='PERCENTAGE_DISCOUNT',discount_percentage=10),dict(redemption_limit=0),dict(redemption_limit=2),dict(repeatable=True),dict(automatic=True),dict(discount_amount=0),dict(discount_amount='1.001')):
+   self.post('offers/',{**payload,**changes},400)
+  coupon=self.post('offers/',payload)
+  self.assertTrue(coupon['code'].startswith('PROMO-'));self.assertFalse(coupon['automatic']);self.assertFalse(coupon['repeatable']);self.assertEqual(coupon['redemption_limit'],1)
+  cart={'branchId':self.br.pk,'cart':[{'id':self.v.pk,'qty':2}]}
+  quote=self.post('perfume-quote/',cart,200)
+  self.assertIsNone(quote['offer']);self.assertEqual(quote['eligibleOffers'],[])
+  self.post('perfume-quote/',{**cart,'couponCode':'INVALID'},400)
+  quote=self.post('perfume-quote/',{**cart,'couponCode':coupon['code'].lower()},200)
+  self.assertTrue(quote['couponApplied']);self.assertEqual(Decimal(str(quote['total'])),Decimal('1148.00'))
+  self.assertEqual(Decimal(str(quote['promotionDiscount'])),Decimal('50.00'))
+  self.assertEqual(Redemption.objects.filter(offer_id=coupon['id']).count(),0)
+  checkout={**cart,'couponCode':coupon['code'],'paymentMethod':'Cash','checkoutKey':'coupon-checkout-test','expectedTotal':quote['total']}
+  first=self.post('sales/pos/checkout/',checkout)['invoice']
+  repeated=self.post('sales/pos/checkout/',checkout)['invoice'];self.assertEqual(first['id'],repeated['id'])
+  self.assertEqual(Redemption.objects.filter(offer_id=coupon['id']).count(),1)
+  self.assertEqual(Redemption.objects.get(offer_id=coupon['id']).discount,Decimal('50.00'))
+  self.post('perfume-quote/',{**cart,'couponCode':coupon['code']},400)
+  self.post('sales/pos/checkout/',{**checkout,'checkoutKey':'new-coupon-checkout'},400)
+  self.assertEqual(m.Invoice.objects.count(),1);self.assertEqual(self.balance(self.v,self.br),18)
+  r=self.api.patch('/api/v1/offers/'+coupon['id']+'/',{'redemption_limit':2},format='json');self.assertEqual(r.status_code,400)
+  r=self.api.patch('/api/v1/offers/'+coupon['id']+'/',{'code':'NEW-CODE'},format='json');self.assertEqual(r.status_code,400)

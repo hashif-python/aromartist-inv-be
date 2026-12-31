@@ -4,12 +4,13 @@ from .models import Role,UserRoleAssignment,UserBranchAssignment
 RESOURCES={
  'inventory.raw_material':'MaterialViewSet','inventory.category':'MaterialCategoryViewSet','inventory.fragrance':'FragranceViewSet','inventory.formulation':'FormulaViewSet','inventory.product':'ProductViewSet','inventory.variant':'VariantViewSet','inventory.bottle_setup':'BottleSizeViewSet','inventory.concentration':'ConcentrationViewSet','inventory.movement':'MovementViewSet','inventory.adjustment':'AdjustmentViewSet','inventory.wastage':'WastageViewSet','inventory.transfer':'TransferViewSet','administration.warehouse':'LocationViewSet','administration.branch':'BranchViewSet','purchases.supplier':'SupplierViewSet','purchases.order':'PurchaseOrderViewSet','purchases.grn':'ReceiptViewSet','purchases.bill':'BillViewSet','purchases.return':'PurchaseReturnViewSet','sales.customer':'CustomerViewSet','sales.invoice':'InvoiceViewSet','sales.return':'SalesReturnViewSet','accounting.expense':'ExpenseViewSet','accounting.ledger':'LedgerViewSet','inventory.batch':'BatchViewSet'}
 HR_RESOURCES=['dashboard','employee','department','designation','attendance','leave_type','leave_balance','leave','salary','salary_revision','payroll_period','payroll','advance','document','shift','shift_assignment','holiday','policy']
+OFFER_PERMISSIONS=['sales.offer.view','sales.offer.create','sales.offer.edit','sales.offer.delete']
 ACTIONS=['manufacture','complete','receive','dispatch','checkout','reverse','view','create','edit','delete','approve','reject','cancel','calculate','pay','disburse','export','download','link_login','check_in','check_out']
 def catalog():
  from apps.pos.permissions import CODES as POS_CODES
  from .permissions import ROLE_PERMISSIONS
  legacy=sorted({p for rows in ROLE_PERMISSIONS.values() for p in rows if p!='*'})
- return POS_CODES+legacy+[f'{resource}.{a}' for resource in RESOURCES for a in ACTIONS]+[f'hrms.{resource}.{a}' for resource in HR_RESOURCES for a in ACTIONS]+['inventory.stock.view','reports.view','access.users.manage','access.roles.manage','access.audit.view','hrms.self_attendance']
+ return POS_CODES+legacy+OFFER_PERMISSIONS+[f'{resource}.{a}' for resource in RESOURCES for a in ACTIONS]+[f'hrms.{resource}.{a}' for resource in HR_RESOURCES for a in ACTIONS]+['inventory.stock.view','reports.view','access.users.manage','access.roles.manage','access.audit.view','hrms.self_attendance']
 def assigned_permissions(user):
  assignments=list(user.roleAssignments.select_related('role'))
  if assignments:return sorted({p for a in assignments for p in a.role.permissions})

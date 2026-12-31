@@ -328,6 +328,9 @@ def checkout(user,data):
         relevant={'branch':loc.pk,'customer':data.get('customerId'),'mobile':data.get('customerMobile'),'discount':str(data.get('discount',0)),'gstRate':str(data.get('gstRate',18)),'interState':data.get('interState',False),'method':data.get('paymentMethod','Cash'),'items':[{'id':row.get('productId') or row.get('id') or row.get('variantId'),'qty':str(row.get('qty')),'recipeRevision':row.get('recipeRevision'),'pricingToken':row.get('pricingToken'),'discount':str(row.get('discount',0))} for row in cart]}
         if data.get("paymentMethod")=="Split":relevant["payments"]=data.get("payments")
         if "offerId" in data:relevant["offerId"]=data["offerId"]
+        if data.get("couponCode"):
+            from apps.promotions.services import normalize_coupon
+            relevant["couponCode"]=normalize_coupon(data["couponCode"])
         fingerprint=hashlib.sha256(json.dumps(relevant,sort_keys=True).encode()).hexdigest()
         existing=Invoice.objects.filter(organization=user.organization,checkoutKey=key).first()
         if existing:
@@ -366,11 +369,12 @@ def checkout(user,data):
         inv.subtotal+=total
     from apps.promotions.services import apply_to_invoice
     inv.total=inv.subtotal
-    promotion=apply_to_invoice(inv,data.get("offerId")) or ZERO
+    promotion=apply_to_invoice(inv,data.get("offerId"),data.get("couponCode")) or ZERO
     manual=D(data.get('discount',0))
     remaining=inv.subtotal-promotion
     if manual>remaining: raise ValidationError('Order discount exceeds subtotal.')
-    lines=list(inv.lines.select_related('variant','product').order_by('pk'))
+    lines=list(inv.lines.select_related('variant__productId','product').order_by('pk'))
+    lines.sort(key=lambda line:(str(line.product_id or line.variant.productId_id),str(line.variant_id or line.product_id)))
     unallocated=manual
     for index,l in enumerate(lines):
         allocated=unallocated if index==len(lines)-1 else min(unallocated,l.total,cash(manual*l.total/remaining)) if remaining else ZERO
