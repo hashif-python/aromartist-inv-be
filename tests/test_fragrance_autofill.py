@@ -149,3 +149,88 @@ class FragranceAutofillTests(TestCase):
         response = self.api.post('/api/v1/perfume-pricing/', payload, format='json')
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data['recipe'][1]['materialId'], self.ingredients[2].pk)
+
+    def test_shared_solvent_used_for_single_and_mixed_fragrances(self):
+        solvent = self.ingredients[2]
+        workspace = self.api.get('/api/v1/perfume-workspace/').data
+        self.assertEqual(workspace['sharedSolventId'], solvent.pk)
+        self.assertEqual(workspace['sharedSolventError'], '')
+        single = {k: v for k, v in self.payload.items() if k != 'recipe'}
+        single.update(useSharedSolvent=True, solventId=solvent.pk)
+        mix = {**single, 'recipe': [
+            {'materialId': self.ingredients[0].pk, 'fragranceId': self.rose.pk, 'percentage': '8'},
+            {'materialId': self.ingredients[1].pk, 'fragranceId': self.oud.pk, 'percentage': '12'},
+            {'materialId': solvent.pk, 'percentage': '80'},
+        ]}
+        for index, payload in enumerate((single, mix)):
+            quote = self.api.post('/api/v1/perfume-pricing/', payload, format='json')
+            self.assertEqual(quote.status_code, 200, quote.data)
+            self.assertEqual(quote.data['recipe'][-1]['materialId'], solvent.pk)
+            self.assertEqual(quote.data['recipe'][-1]['quantity'], 80)
+            saved = self.api.post('/api/v1/perfume-products/',
+                                  {**payload, 'pricingToken': quote.data['pricingToken']}, format='json')
+            self.assertEqual(saved.status_code, 201, saved.data)
+            self.assertEqual(m.Product.objects.get(pk=saved.data['id']).recipe[-1]['materialId'], solvent.pk)
+            checkout = self.api.post('/api/v1/sales/pos/checkout/', {
+                'branchId': self.br.pk, 'checkoutKey': f'shared-solvent-{index}',
+                'cart': [{'productId': saved.data['id'], 'qty': 1,
+                          'recipeRevision': saved.data['recipeRevision'],
+                          'pricingToken': saved.data['pricingToken']}],
+                'paymentMethod': 'Cash', 'tendered': 1000,
+            }, format='json')
+            self.assertEqual(checkout.status_code, 201, checkout.data)
+        balances = [m.Stock.objects.get(location=self.br, material=r).quantity for r in self.ingredients]
+        self.assertEqual(balances, [972, 988, 840])
+
+    def test_shared_solvent_rejects_missing_ambiguous_and_changed_configuration(self):
+        solvent = self.ingredients[2]
+        payload = {k: v for k, v in self.payload.items() if k != 'recipe'}
+        payload.update(useSharedSolvent=True, solventId=solvent.pk)
+
+        def rejected(body, solvent_error=True):
+            for endpoint in ('/api/v1/perfume-pricing/', '/api/v1/perfume-products/'):
+                res = self.api.post(endpoint, body, format='json')
+                self.assertEqual(res.status_code, 400, res.data)
+                if solvent_error:
+                    self.assertIn('solventId', res.data)
+
+        replacement = m.Material.objects.create(organization=self.org, name='Other solvent',
+                                                code='OTHER-S', category='Solvent', unit='ml')
+        workspace = self.api.get('/api/v1/perfume-workspace/').data
+        self.assertIsNone(workspace['sharedSolventId'])
+        self.assertIn('Multiple', workspace['sharedSolventError'])
+        rejected(payload)
+
+        solvent.status = 'inactive'
+        solvent.save()
+        workspace = self.api.get('/api/v1/perfume-workspace/').data
+        self.assertEqual(workspace['sharedSolventId'], replacement.pk)
+        rejected(payload)
+        rejected({**payload, 'solventId': replacement.pk, 'recipe': self.payload['recipe']}, solvent_error=False)
+        replacement.status = 'inactive'
+        replacement.save()
+        self.assertIsNone(self.api.get('/api/v1/perfume-workspace/').data['sharedSolventId'])
+        rejected(payload)
+        self.assertFalse(m.Product.objects.exists())
+
+    def test_shared_solvent_ignores_other_organizations_and_inactive_solvents(self):
+        from apps.accounts.models import Organization
+        foreign = Organization.objects.create(name='Another perfume shop')
+        m.Material.objects.create(organization=foreign, name='Foreign solvent',
+                                  code='S', category='Solvent', unit='ml')
+        m.Material.objects.create(organization=self.org, name='Inactive solvent',
+                                  code='OLD-S', category='Solvent', unit='ml', status='inactive')
+        workspace = self.api.get('/api/v1/perfume-workspace/').data
+        self.assertEqual(workspace['sharedSolventId'], self.ingredients[2].pk)
+
+    def test_shared_solvent_retains_eda_ratio_automatically(self):
+        self.bottle.volumeMl = Decimal('50')
+        self.bottle.save()
+        self.rose.pricesByType = {'EDA': {self.bottle.pk: '799'}}
+        self.rose.save()
+        payload = {'fragranceId': self.rose.pk, 'bottleSizeId': self.bottle.pk,
+                   'fragranceType': 'EDA', 'useSharedSolvent': True}
+        quote = self.api.post('/api/v1/perfume-pricing/', payload, format='json')
+        self.assertEqual(quote.status_code, 200, quote.data)
+        self.assertEqual([r['quantity'] for r in quote.data['recipe']], [25, 25])
+        self.assertEqual(quote.data['recipe'][1]['materialId'], self.ingredients[2].pk)

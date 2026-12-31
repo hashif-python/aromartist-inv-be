@@ -63,13 +63,40 @@ def formula_number(value):
         raise ValidationError({'formulaNo':'Enter a formula number of at most 60 characters.'})
     return value.strip()
 
+def shared_solvent_configuration(materials):
+    """Return the organization's sole usable solvent, without guessing stock usage."""
+    candidates=[x for x in materials if active_ingredient(x) and material_type(x)=='Solvent']
+    if len(candidates)==1:
+        return candidates[0], ''
+    if not candidates:
+        return None, 'Configure one active solvent measured in ml in Raw Materials.'
+    return None, 'Multiple active solvents are configured. Keep only the solvent used for all new fragrances active in Raw Materials.'
+
+def shared_solvent(user):
+    materials=m.Material.objects.filter(organization=user.organization,status='active',unit='ml').select_related('categoryRef','subcategoryRef')
+    solvent,error=shared_solvent_configuration(materials)
+    if error:
+        raise ValidationError({'solventId':error})
+    return solvent
+
 def resolve_product_form(user, data):
     """Build the single-fragrance recipe from current master data.
 
     Explicit recipes remain supported for customer blends and existing clients.
     The automatic mode is only selected when the recipe key is omitted.
     """
+    solvent=None
+    if data.get('useSharedSolvent') is True:
+        solvent=shared_solvent(user)
+        if data.get('solventId') and str(data['solventId'])!=str(solvent.pk):
+            raise ValidationError({'solventId':'The shared solvent has changed. Reload the fragrance catalogue before continuing.'})
     if 'recipe' in data:
+        if solvent is not None:
+            rows=recipe(user,data['recipe'])
+            solvents=[r['materialId'] for r in rows if material_type(s.owned(m.Material,r['materialId'],user))=='Solvent']
+            if solvents!=[solvent.pk]:
+                raise ValidationError({'solventId':'Use only the shared solvent in the formulation. Reload the fragrance catalogue.'})
+            return {**data,'recipe':rows}
         return dict(data)
     from .pricing import TYPES
     fragrance=s.owned(m.Fragrance,data.get('fragranceId'),user)
@@ -86,7 +113,9 @@ def resolve_product_form(user, data):
     entries=fragrance.pricesByType.get(kind,{})
     if not isinstance(entries,dict) or not entries.get(bottle.pk):
         raise ValidationError({'fragranceType':'This fragrance has no price for the selected bottle and type.'})
-    if data.get('solventId'):
+    if solvent is not None:
+        pass  # New product forms share the same organization solvent.
+    elif data.get('solventId'):
         solvent=s.owned(m.Material,data['solventId'],user)
         if not active_ingredient(solvent) or material_type(solvent)!='Solvent':
             raise ValidationError({'solventId':'Choose an active solvent measured in ml.'})
