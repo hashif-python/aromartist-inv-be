@@ -87,22 +87,39 @@ class TenantViewSet(viewsets.ModelViewSet):
     pagination_class=None
     def get_queryset(self):
         from apps.accounts.access import scoped_erp
-        qs=scoped_erp(self.queryset.filter(organization_id=self.request.user.organization_id),self.request.user).order_by('-created_at')
+        qs=scoped_erp(self.queryset.filter(organization_id=self.request.user.organization_id),self.request.user).order_by('-created_at','pk')
         search=self.request.query_params.get('search')
         if search:
-            fields=[f.name for f in qs.model._meta.fields if isinstance(f,(m.models.CharField,m.models.TextField)) and f.name!='id']
-            q=Q()
-            for f in fields: q|=Q(**{f+'__icontains':search})
-            qs=qs.filter(q)
+            from .pagination import search_queryset
+            qs=search_queryset(qs,search,related='page' in self.request.query_params)
         for key in ['status','category','productId','fragranceId','concentrationId','bottleSizeId','formulaId']:
             if key in self.request.query_params and key in [f.name for f in qs.model._meta.fields]: qs=qs.filter(**{key:self.request.query_params[key]})
         return qs
     def list(self,request,*args,**kwargs):
         # Arrays match the existing UI; pagination is opt-in for API consumers.
         if 'page' not in request.query_params: return super().list(request,*args,**kwargs)
-        from rest_framework.pagination import PageNumberPagination
-        paginator=PageNumberPagination();paginator.page_size=50;paginator.page_size_query_param='page_size';paginator.max_page_size=200
-        items=paginator.paginate_queryset(self.filter_queryset(self.get_queryset()),request)
+        from .pagination import CataloguePagination,ordered_queryset
+        qs=self.filter_queryset(self.get_queryset())
+        if qs.model is m.Material:
+            category=request.query_params.get('categoryRef')
+            subcategory=request.query_params.get('subcategoryRef')
+            if category:
+                name=m.MaterialCategory.objects.filter(organization=request.user.organization,pk=category).values_list('name',flat=True).first()
+                filters=Q(categoryRef_id=category)
+                if name:filters|=Q(categoryRef__isnull=True,category=name)
+                qs=qs.filter(filters)
+            if subcategory:qs=qs.filter(subcategoryRef_id=subcategory)
+            qs=qs.select_related('categoryRef','subcategoryRef')
+        if qs.model is m.Movement:
+            if request.query_params.get('transaction'):qs=qs.filter(transaction=request.query_params['transaction'])
+            qs=qs.select_related('stock__material','stock__variant','stock__location','user')
+        if qs.model is m.Invoice:
+            qs=qs.select_related('branch','salesperson').prefetch_related('lines')
+        if qs.model is m.Formula:
+            qs=qs.select_related('fragranceId','bottleSizeId','concentrationId')
+        qs=ordered_queryset(qs,request.query_params.get('ordering'))
+        paginator=CataloguePagination()
+        items=paginator.paginate_queryset(qs,request)
         return paginator.get_paginated_response(self.get_serializer(items,many=True).data)
     def perform_create(self,serializer): serializer.save(organization=self.request.user.organization)
     @transaction.atomic

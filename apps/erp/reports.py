@@ -3,7 +3,7 @@ from collections import defaultdict
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from django.utils.timezone import localdate
-from django.db.models import Sum
+from django.db.models import Sum,Q
 from . import models as m, services as svc, serializers as s
 from .category_utils import material_type
 from apps.accounts.permissions import has
@@ -44,14 +44,17 @@ def _recipe_minimums(user):
 def stock_rows(user):
     recipe_minimums = _recipe_minimums(user)
     rows=[]
-    for stock in svc.scoped_stocks(user):
+    stocks=svc.scoped_stocks(user).select_related('material__categoryRef','material__subcategoryRef','variant__formulaId')
+    totals={r['stock_id']:(r['incoming'] or Decimal(0),-(r['outgoing'] or Decimal(0)))
+            for r in m.Movement.objects.filter(organization=user.organization,stock__in=stocks)
+            .values('stock_id').annotate(incoming=Sum('delta',filter=Q(delta__gt=0)),outgoing=Sum('delta',filter=Q(delta__lt=0)))}
+    for stock in stocks:
         item=stock.material or stock.variant
         cost=item.currentCost if stock.material_id else item.costPrice
         configured_min = item.minStock if stock.material_id or item.formulaId.percentageRecipe else 10
         recipe_min = recipe_minimums.get(str(item.pk), Decimal('0')) if stock.material_id else Decimal('0')
         threshold = max(configured_min, recipe_min)
-        mov=stock.movements.all()
-        incoming=sum(x.delta for x in mov if x.delta>0);outgoing=sum(-x.delta for x in mov if x.delta<0)
+        incoming,outgoing=totals.get(stock.pk,(Decimal(0),Decimal(0)))
         rows.append({'id':stock.pk,'itemId':item.pk,'code':item.code if stock.material_id else item.sku,'name':item.name,'category':item.category if stock.material_id else item.concentrationId.code,'categoryType':material_type(item) if stock.material_id else '', 'itemType':'Raw Material' if stock.material_id else 'Finished Product','type':'Raw Material' if stock.material_id else 'Finished Goods','location':stock.location.name,'locationType':stock.location.kind,'opening':stock.quantity-incoming+outgoing,'incoming':incoming,'outgoing':outgoing,'available':stock.quantity,'stock':f'{stock.quantity} {item.unit if stock.material_id else "pcs"}','unit':item.unit if stock.material_id else 'pcs','unitCost':cost,'value':stock.quantity*cost,'totalValue':stock.quantity*cost,'minStock':threshold,'configuredMinStock':configured_min,'recipeMinStock':recipe_min,'stockStatus':'Out of Stock' if stock.quantity==0 else 'Low Stock' if stock.quantity<=threshold else 'Optimal'})
     return rows
 

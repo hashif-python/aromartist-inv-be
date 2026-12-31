@@ -80,6 +80,29 @@ class Projection(generics.GenericAPIView):
             data['payrollLiability']=sum(p.net for p in payroll)
             data['advanceReceivable']=sum(a.amount-a.repaid for a in advances)
         else: raise ValidationError('Unsupported projection.')
+        if mode in ('stock','low') and 'page' in request.query_params and not request.query_params.get('priceHistory'):
+            # Derived stock thresholds and totals must be calculated before filtering
+            # and ordering; only the requested slice is serialized to the browser.
+            from .pagination import CataloguePagination
+            facets={'warehouses': sorted({r['location'] for r in data if r['locationType']=='Warehouse'}),
+                    'branches': sorted({r['location'] for r in data if r['locationType']=='Branch'}),
+                    'categories': sorted({r['category'] for r in data if r['itemType']=='Raw Material'})}
+            for field in ('location','itemType','category','stockStatus'):
+                value=request.query_params.get(field)
+                if value:data=[r for r in data if r[field]==value]
+            search=request.query_params.get('search','')[:160].casefold().strip()
+            if search:data=[r for r in data if any(search in str(r.get(k,'')).casefold() for k in ('code','name','location','category','itemType','stockStatus'))]
+            ordering=request.query_params.get('ordering','name')
+            field=ordering.lstrip('-')
+            allowed={'code','name','location','opening','incoming','outgoing','available','unitCost','value','stockStatus','latestPurchasePrice','minStock','shortage'}
+            if field not in allowed:raise ValidationError({'ordering':'Invalid stock ordering.'})
+            data.sort(key=lambda r:str(r['id']))
+            data.sort(key=lambda r:(r.get(field) is None,r.get(field) if r.get(field) is not None else ''),reverse=ordering.startswith('-'))
+            paginator=CataloguePagination()
+            items=paginator.paginate_queryset(data,request)
+            result=paginator.get_paginated_response(svc.json_num(items))
+            result.data['facets']=facets
+            return result
         return Response(svc.json_num(data))
     @transaction.atomic
     def post(self,request):

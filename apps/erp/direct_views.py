@@ -14,18 +14,33 @@ class PerfumeProducts(APIView):
     def get(self,request,pk=None):
         permit(request.user,'inventory.product.view','inventory.view','sales.invoice.checkout','sales.pos','pos.stock.view')
         branch=sale_branch(request.user,request.query_params) if request.query_params.get('branchId') else None
-        qs=m.Product.objects.filter(organization=request.user.organization,directBlend=True).order_by('name')
+        qs=m.Product.objects.filter(organization=request.user.organization,directBlend=True).order_by('name','pk')
         if request.query_params.get('status') == 'active':qs=qs.filter(status='active')
         if pk:qs=qs.filter(pk=pk)
         if request.query_params.get('search'):
             from django.db.models import Q
             query=request.query_params['search'][:120]
             qs=qs.filter(Q(name__icontains=query)|Q(code__icontains=query)|Q(formulaNo__icontains=query)|Q(fragranceId__name__icontains=query))
-        # Preserve the existing lightweight unpaginated admin catalogue.
+        # New web consumers opt into a counted, bounded page. Legacy arrays and
+        # mobile offset callers remain compatible.
+        paginator=None
+        if not pk and 'page' in request.query_params:
+            from .pagination import CataloguePagination,ordered_queryset
+            qs=ordered_queryset(qs,request.query_params.get('ordering'),default='name')
+            paginator=CataloguePagination()
+            page=paginator.paginate_queryset(qs.select_related('fragranceId'),request)
         if not pk and request.query_params.get('catalogueSummary')=='1' and branch is None:
             from .serializers import ProductSerializer
-            records=ProductSerializer(qs,many=True,context={'request':request}).data
-            return Response([dict(id=p['id'],name=p['name'],code=p['code'],formulaNo=p.get('formulaNo',''),fragranceName=p.get('fragranceName',''),fillVolumeMl=p['fillVolumeMl'],sellingPrice=p['sellingPrice'],status=p['status'],available=p['availableStock']) for p in records])
+            records=ProductSerializer(page if paginator else qs,many=True,context={'request':request}).data
+            values=[dict(id=p['id'],name=p['name'],code=p['code'],formulaNo=p.get('formulaNo',''),fragranceName=p.get('fragranceName',''),fillVolumeMl=p['fillVolumeMl'],sellingPrice=p['sellingPrice'],status=p['status'],available=p['availableStock']) for p in records]
+            return paginator.get_paginated_response(values) if paginator else Response(values)
+        if paginator:
+            token=s.POS_READ_CACHE.set((request.user,{},{}))
+            try:
+                values=[product_data(p,request.user,branch) for p in page]
+            finally:
+                s.POS_READ_CACHE.reset(token)
+            return paginator.get_paginated_response(values)
         # Offset pagination is opt-in to preserve existing web consumers.
         try:offset=int(request.query_params.get('offset',0));limit=int(request.query_params.get('limit',200))
         except (ValueError,TypeError):raise ValidationError('Invalid catalogue pagination.')
@@ -51,12 +66,17 @@ class PerfumeProducts(APIView):
 class BlendWorkspace(APIView):
     def get(self,request):
         permit(request.user,'inventory.product.create','inventory.product.view','inventory.view','sales.invoice.checkout','sales.pos','pos.stock.view')
-        branches=scoped_erp(m.Location.objects.filter(organization=request.user.organization,kind='Branch',status='active'),request.user)
+        branches=scoped_erp(m.Location.objects.filter(organization=request.user.organization,kind='Branch',status='active'),request.user).prefetch_related('physicalBranches')
+        branch_rows=[dict(id=b.pk,name=b.name,code=b.code,isVirtual=b.isVirtual,physicalBranches=[p.pk for p in b.physicalBranches.all()]) for b in branches]
+        # POS needs only branch options initially; fetch the recipe workspace
+        # when the mix editor actually opens.
+        if request.query_params.get('branchesOnly')=='1':
+            return Response(dict(branches=branch_rows))
         materials=m.Material.objects.filter(organization=request.user.organization,status='active',unit='ml').select_related('categoryRef','subcategoryRef')
         from .category_utils import material_type,active_ingredient
         fragrances=m.Fragrance.objects.filter(organization=request.user.organization,status='active').select_related('perfumeOilId__categoryRef','perfumeOilId__subcategoryRef').order_by('name')
         bottles=m.BottleSize.objects.filter(organization=request.user.organization,status='active').order_by('volumeMl','name')
-        return Response(dict(fragrances=[dict(id=f.pk,name=f.name,code=f.code,perfumeOilId=f.perfumeOilId_id,oilName=f.perfumeOilId.name,pricesByType=f.pricesByType) for f in fragrances if f.perfumeOilId.organization_id==request.user.organization_id and active_ingredient(f.perfumeOilId) and material_type(f.perfumeOilId)=='Perfume Oil'],fragranceTypes=[dict(code=k,name=v[0],minOil=v[1],maxOil=v[2]) for k,v in TYPES.items()],bottleSizes=[dict(id=b.pk,name=b.name,volumeMl=str(b.volumeMl),packaging=[dict(materialId=getattr(b,field+'_id'),name=getattr(b,field).name if getattr(b,field+'_id') else '',role=role) for role,field in [('Bottle','bottleMaterialRef'),('Cap','capMaterialRef'),('Pump / atomizer','pumpMaterialRef'),('Label','labelMaterialRef'),('Dip tube','dipTubeMaterialRef')] if getattr(b,field+'_id')],configured=bool(b.bottleMaterialRef_id and b.capMaterialRef_id and b.pumpMaterialRef_id and b.labelMaterialRef_id)) for b in bottles],branches=[dict(id=b.pk,name=b.name,code=b.code,isVirtual=b.isVirtual,physicalBranches=list(b.physicalBranches.values_list('pk',flat=True))) for b in branches],materials=[dict(id=x.pk,name=x.name,type=material_type(x),fragrancePrices=x.fragrancePrices) for x in materials if active_ingredient(x) and material_type(x) in {'Perfume Oil','Solvent'}]))
+        return Response(dict(fragrances=[dict(id=f.pk,name=f.name,code=f.code,perfumeOilId=f.perfumeOilId_id,oilName=f.perfumeOilId.name,pricesByType=f.pricesByType) for f in fragrances if f.perfumeOilId.organization_id==request.user.organization_id and active_ingredient(f.perfumeOilId) and material_type(f.perfumeOilId)=='Perfume Oil'],fragranceTypes=[dict(code=k,name=v[0],minOil=v[1],maxOil=v[2]) for k,v in TYPES.items()],bottleSizes=[dict(id=b.pk,name=b.name,volumeMl=str(b.volumeMl),packaging=[dict(materialId=getattr(b,field+'_id'),name=getattr(b,field).name if getattr(b,field+'_id') else '',role=role) for role,field in [('Bottle','bottleMaterialRef'),('Cap','capMaterialRef'),('Pump / atomizer','pumpMaterialRef'),('Label','labelMaterialRef'),('Dip tube','dipTubeMaterialRef')] if getattr(b,field+'_id')],configured=bool(b.bottleMaterialRef_id and b.capMaterialRef_id and b.pumpMaterialRef_id and b.labelMaterialRef_id)) for b in bottles],branches=branch_rows,materials=[dict(id=x.pk,name=x.name,type=material_type(x),fragrancePrices=x.fragrancePrices) for x in materials if active_ingredient(x) and material_type(x) in {'Perfume Oil','Solvent'}]))
 
 @extend_schema(exclude=True)
 class BlendQuote(APIView):
