@@ -22,6 +22,7 @@ from apps.accounts.serializers import ProfileSerializer
 from apps.accounts.models import Organization
 from apps.erp import models as e,services as s
 from apps.erp.serializers import CustomerSerializer
+from apps.erp.receipt_details import invoice_receipt_details
 from apps.erp.pagination import CataloguePagination
 from . import models as p
 
@@ -46,7 +47,7 @@ def branch(user,identifier):
     return item
 
 def invoices(user,b):
-    qs=e.Invoice.objects.filter(organization=user.organization,branch=b).select_related('salesperson','branch').prefetch_related('lines')
+    qs=e.Invoice.objects.filter(organization=user.organization,branch=b).select_related('salesperson','branch','organization').prefetch_related('lines')
     return qs if has(user,'pos.orders.branch') else qs.filter(salesperson=user)
 
 def receipt(inv):
@@ -54,7 +55,7 @@ def receipt(inv):
     tendered=sale.tendered if sale else inv.paid
     # Deliberately excludes formulation/cost snapshots and sensitive customer notes.
     returns=list(e.SalesReturn.objects.filter(line__invoice=inv).values('returnRef','qty','refundAmount','condition','reason','created_at','line__sku'))
-    return dict(id=inv.pk,invoiceNumber=inv.invoiceNumber,branchId=inv.branch_id,branchName=inv.branch.name,business=inv.organization.name,tendered=tendered,change=max(Decimal("0"),tendered-inv.paid) if inv.paymentMethod=="Cash" else Decimal("0"),customerName=inv.customerName,customerMobile=inv.customerMobile,cashier=inv.salesperson.first_name or inv.salesperson.username,date=inv.date,createdAt=inv.created_at,status=inv.status,paymentMethod=inv.paymentMethod,payments=breakdown(inv),subtotal=inv.subtotal,discount=inv.discount,tax=inv.tax,total=inv.total,paid=inv.paid,stockPosted=True,returns=returns,lines=[dict(id=l.pk,variantId=l.variant_id or l.product_id,name=l.productName,sku=l.sku,qty=l.qty,rate=l.rate,discount=l.discount,total=l.total,returned=l.returned) for l in inv.lines.all()])
+    return dict(**invoice_receipt_details(inv),id=inv.pk,invoiceNumber=inv.invoiceNumber,branchId=inv.branch_id,branchName=inv.branch.name,business=inv.organization.name,tendered=tendered,change=max(Decimal("0"),tendered-inv.paid) if inv.paymentMethod=="Cash" else Decimal("0"),customerName=inv.customerName,customerMobile=inv.customerMobile,cashier=inv.salesperson.first_name or inv.salesperson.username,date=inv.date,createdAt=inv.created_at,status=inv.status,paymentMethod=inv.paymentMethod,payments=breakdown(inv),subtotal=inv.subtotal,discount=inv.discount,tax=inv.tax,gstRate=inv.gstRate,taxableAmount=inv.taxableAmount,cgst=inv.cgst,sgst=inv.sgst,igst=inv.igst,total=inv.total,paid=inv.paid,stockPosted=True,returns=returns,lines=[dict(id=l.pk,variantId=l.variant_id or l.product_id,name=l.productName,sku=l.sku,qty=l.qty,rate=l.rate,discount=l.discount,total=l.total,returned=l.returned) for l in inv.lines.all()])
 
 def shift_summary(shift):
     inv=e.Invoice.objects.filter(pos_sale__shift=shift)
@@ -277,6 +278,7 @@ class Mobile(APIView):
                         if not e.Product.objects.filter(organization=u.organization,pk=row['productId'],directBlend=True,status='active').exists():raise ValidationError('Unknown or inactive perfume product.')
                         if row.get('recipeRevision') is None or not row.get('pricingToken'):raise ValidationError('Refresh the perfume product before saving this draft.')
                     elif not e.Variant.objects.filter(organization=u.organization,pk=row.get('id')).exists():raise ValidationError('Unknown variant.')
+                s.manual_order_discount(u,payload,payload['cart'])
                 if not d:d=p.Draft(organization=u.organization,cashier=u,branch=b)
                 d.payload=payload;d.label=str(data.get('label','Held sale'))[:100]
             if pk:d.revision+=1
@@ -312,7 +314,7 @@ class Mobile(APIView):
             if not isinstance(key,str) or not 8<=len(key)<=64:raise ValidationError('A stable checkout idempotency key is required.')
             if data.get('paymentMethod') not in METHODS+['Split']:raise ValidationError('Mobile supports Cash, Card, UPI and Bank Transfer. These record externally collected payments.')
             if not isinstance(data.get('cart'),list) or len(data['cart'])>100 or any(not isinstance(row,dict) for row in data['cart']):raise ValidationError('Invalid cart.')
-            if s.D(data.get('discount',0)) or any(s.D(row.get('discount',0)) for row in data['cart']):require(u,'pos.discount.apply')
+            s.manual_order_discount(u,data,data['cart'])
             existing=e.Invoice.objects.filter(organization=u.organization,checkoutKey=key).first()
             state,shift=register_status(u,b,lock=True)
             if not existing and not state['ready']:

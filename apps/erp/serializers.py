@@ -516,6 +516,20 @@ class PurchaseReturnSerializer(TenantSerializer):
     class Meta(TenantSerializer.Meta): model=m.PurchaseReturn
 
 class InvoiceSerializer(TenantSerializer):
+    createdAt=serializers.DateTimeField(source='created_at',read_only=True)
+    receiptBusinessName=serializers.SerializerMethodField()
+    branchAddress=serializers.CharField(source='branch.location',read_only=True)
+    branchPhone=serializers.CharField(source='branch.phone',read_only=True)
+    receiptDate=serializers.DateField(source='date',format='%d-%m-%Y',read_only=True)
+    receiptTime=serializers.SerializerMethodField()
+    orderType=serializers.SerializerMethodField()
+    def get_receiptBusinessName(self,o)->str:
+        from .receipt_details import receipt_business_name
+        return receipt_business_name(o)
+    def get_receiptTime(self,o)->str:
+        from .receipt_details import receipt_time
+        return receipt_time(o)
+    def get_orderType(self,o)->str: return 'Sale'
     taxTotal=serializers.DecimalField(source="tax",max_digits=18,decimal_places=4,read_only=True)
     paymentStatus=serializers.CharField(source="status",read_only=True)
     qty=serializers.SerializerMethodField()

@@ -114,7 +114,7 @@ class TenantViewSet(viewsets.ModelViewSet):
             if request.query_params.get('transaction'):qs=qs.filter(transaction=request.query_params['transaction'])
             qs=qs.select_related('stock__material','stock__variant','stock__location','user')
         if qs.model is m.Invoice:
-            qs=qs.select_related('branch','salesperson').prefetch_related('lines')
+            qs=qs.select_related('branch','salesperson','organization').prefetch_related('lines')
         if qs.model is m.Formula:
             qs=qs.select_related('fragranceId','bottleSizeId','concentrationId')
         qs=ordered_queryset(qs,request.query_params.get('ordering'))
@@ -521,8 +521,7 @@ class InvoiceViewSet(PostedViewSet):
     queryset=m.Invoice.objects.all();serializer_class=s.InvoiceSerializer
     read_permissions=['sales.view','finance.view'];write_permissions=['sales.pos']
     def get_queryset(self):
-        qs=super().get_queryset()
-        return qs
+        return super().get_queryset().select_related('branch','organization','salesperson').prefetch_related('lines')
     def create(self,*args,**kwargs): raise ValidationError('Use /sales/pos/checkout/ to create an invoice.')
     @transaction.atomic
     def update(self,request,*args,**kwargs):

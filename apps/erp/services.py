@@ -27,6 +27,16 @@ def integer(value):
     return int(n)
 
 def cash(n): return n.quantize(Decimal('.01'),rounding=ROUND_HALF_UP)
+def manual_order_discount(user,data,cart):
+    """One policy for web/mobile quote, held sale and final posting."""
+    manual=D(data.get('discount',0))
+    if manual or any(D(row.get('discount',0)) for row in cart):
+        if not has(user,'pos.discount.apply'):
+            raise PermissionDenied('You do not have permission to apply manual discounts.')
+    if manual!=cash(manual):
+        raise ValidationError('Enter the order discount with at most two decimal places.')
+    return cash(manual)
+
 def number(prefix,organization,day=None):
     from apps.common.services.code_generator import allocate
     prefix={'TR':'TRF'}.get(prefix,prefix)
@@ -336,9 +346,7 @@ def checkout(user,data):
         if existing:
             if existing.salesperson_id!=user.pk or existing.branch_id!=loc.pk or existing.checkoutFingerprint!=fingerprint: raise ValidationError('This checkout request key was already used for a different sale.')
             return existing
-    from apps.accounts.permissions import has
-    if not has(user,"*") and (D(data.get("discount",0)) or any(D(row.get("discount",0)) for row in cart)):
-        raise ValidationError("Manual discounts require administrator access.")
+    manual=manual_order_discount(user,data,cart)
     from apps.pos.models import Shift
     if Shift.objects.filter(cashier=user,register__branch=loc,closed_at=None,closingRequested=True).exists(): raise ValidationError('Register closing is awaiting approval; new sales are blocked.')
     if not cart: raise ValidationError('Cart cannot be empty.')
@@ -370,9 +378,8 @@ def checkout(user,data):
     from apps.promotions.services import apply_to_invoice
     inv.total=inv.subtotal
     promotion=apply_to_invoice(inv,data.get("offerId"),data.get("couponCode")) or ZERO
-    manual=D(data.get('discount',0))
     remaining=inv.subtotal-promotion
-    if manual>remaining: raise ValidationError('Order discount exceeds subtotal.')
+    if manual>remaining: raise ValidationError('Order discount exceeds subtotal after promotions.')
     lines=list(inv.lines.select_related('variant__productId','product').order_by('pk'))
     lines.sort(key=lambda line:(str(line.product_id or line.variant.productId_id),str(line.variant_id or line.product_id)))
     unallocated=manual

@@ -26,7 +26,7 @@ class MobilePOS(TestCase):
  def open(self):return self.mobile('shifts',{'registerId':self.reg.pk,'opening':'100'},201)
  def checkout(self,key='mobile-test-key',qty=1,**kwargs):return self.mobile('checkout',{'cart':[{'id':self.v.pk,'qty':qty}],'paymentMethod':'Cash','checkoutKey':key,**kwargs},201)
  def test_mobile_login_refresh(self):
-  self.api.force_authenticate(None);r=self.mobile('login',{'username':'mobile_cashier','password':'Strong-POS-582!'})
+  self.api.force_authenticate(None);self.api.credentials(HTTP_X_PERFUMOSOL_CLIENT="mobile");r=self.mobile('login',{'username':'mobile_cashier','password':'Strong-POS-582!'})
   self.assertNotIn('refresh',r);self.assertNotIn('access',r);self.assertTrue(self.api.cookies['perfumosol_refresh']['httponly']);r=self.api.post('/api/v1/auth/token/refresh/',{},format='json');self.assertEqual(r.status_code,200)
   from unittest.mock import patch
   from datetime import timedelta
@@ -35,7 +35,7 @@ class MobilePOS(TestCase):
   with patch('apps.accounts.cookie_auth.timezone.localdate',return_value=tomorrow):
    self.assertEqual(self.api.get('/api/v1/auth/me/').status_code,401);self.assertEqual(self.api.post('/api/v1/auth/token/refresh/',{},format='json').status_code,401)
  def test_unlinked_cashier_denied(self):
-  self.cashier.employees.update(user=None);self.api.force_authenticate(None);self.mobile('login',{'username':'mobile_cashier','password':'Strong-POS-582!'},403)
+  self.cashier.employees.update(user=None);self.api.force_authenticate(None);self.api.credentials(HTTP_X_PERFUMOSOL_CLIENT="mobile");self.mobile('login',{'username':'mobile_cashier','password':'Strong-POS-582!'},403)
  def test_stock_redaction_scope(self):
   rows=self.mobile('products');self.assertEqual(rows[0]['available'],20);self.assertNotIn('costPrice',rows[0]);self.assertNotIn('formulaId',rows[0])
   self.assertEqual(self.api.get('/api/v1/pos/mobile/stock/',{'branchId':self.br2.pk}).status_code,403)

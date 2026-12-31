@@ -64,15 +64,52 @@ def normalize_phone(value):
     return digits
 
 def invoice_pdf(invoice):
-    out=io.BytesIO();doc=SimpleDocTemplate(out,pagesize=A4,rightMargin=42,leftMargin=42,topMargin=42,bottomMargin=42)
-    styles=getSampleStyleSheet();story=[Paragraph('AROMA ARTIST | TAX INVOICE',styles['Title']),Spacer(1,14)]
-    for text in [f'Invoice: {invoice.invoiceNumber}',f'Date: {invoice.date}',f'Customer: {invoice.customerName}',f'Mobile: {invoice.customerMobile or "-"}']:
-        story.append(Paragraph(escape(str(text)),styles['Normal']));story.append(Spacer(1,6))
-    data=[['Product','Qty','Rate','Discount','Total']]
-    for line in invoice.lines.all():data.append([str(line.productName)[:42],str(line.qty),str(line.rate),str(line.discount),str(line.total)])
-    data += [['','','','Subtotal',str(invoice.subtotal)],['','','','Discount',str(invoice.discount)],['','','','Tax',str(invoice.tax)],['','','','TOTAL',str(invoice.total)]]
-    table=Table(data,colWidths=[210,43,76,85,88],repeatRows=1,hAlign='LEFT');table.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#172B4D')),('TEXTCOLOR',(0,0),(-1,0),colors.white),('BOTTOMPADDING',(0,0),(-1,-1),8),('TOPPADDING',(0,0),(-1,-1),8),('LINEBELOW',(0,0),(-1,-1),.3,colors.lightgrey),('VALIGN',(0,0),(-1,-1),'TOP')]))
-    story.extend([Spacer(1,18),table]);doc.build(story);return out.getvalue()
+    from .receipt_details import invoice_receipt_details
+    from .split_payments import breakdown
+    details=invoice_receipt_details(invoice)
+    from decimal import Decimal
+    fmt=lambda value: f'{Decimal(str(value)):.2f}'
+    out=io.BytesIO()
+    doc=SimpleDocTemplate(out,pagesize=A4,rightMargin=42,leftMargin=42,topMargin=42,bottomMargin=42)
+    styles=getSampleStyleSheet()
+    normal=styles['Normal']
+    def paragraph(value,style=normal):
+        return Paragraph(escape(str(value)),style)
+    story=[paragraph(details['receiptBusinessName'],styles['Title'])]
+    for text in (details['branchAddress'],
+                 f"Phone: {details['branchPhone']}" if details['branchPhone'] else '',
+                 invoice.branch.name,'TAX INVOICE' if invoice.tax else 'SALES RECEIPT'):
+        if text:story.append(paragraph(text))
+    story.append(Spacer(1,12))
+    for text in [f'Bill No: {invoice.invoiceNumber}',f"Date: {details['receiptDate']}",
+                 f"Time: {details['receiptTime']}",f'Payment: {invoice.paymentMethod}',
+                 f'Customer: {invoice.customerName or "Walk-in customer"}',f'Phone: {invoice.customerMobile or "-"}',
+                 f"Order Type: {details['orderType']}",f'Cashier: {invoice.salesperson.get_full_name() or invoice.salesperson.username}']:
+        story.append(paragraph(text))
+    if invoice.paymentMethod=='Split':
+        for payment in breakdown(invoice):
+            story.append(paragraph(f"{payment['method']}: INR {fmt(payment['amount'])}"))
+    data=[['Item','Qty','Rate','Amount']]
+    for line in invoice.lines.all():
+        name=escape(line.productName)
+        if line.sku:name+='<br/>'+escape(line.sku)
+        if line.discount:name+='<br/>Discount: '+fmt(line.discount)
+        data.append([Paragraph(name,normal),str(line.qty),fmt(line.rate),fmt(line.total)])
+    data.extend([['','','Sub Total',fmt(invoice.subtotal)],['','','(-) Discount',fmt(invoice.discount)]])
+    if invoice.tax:
+        data.append(['','','Taxable value',fmt(invoice.taxableAmount or invoice.total-invoice.tax)])
+        if invoice.igst:data.append(['','','IGST',fmt(invoice.igst)])
+        elif invoice.cgst or invoice.sgst:
+            data.extend([['','','CGST',fmt(invoice.cgst)],['','','SGST',fmt(invoice.sgst)]])
+        else:data.append(['','','GST recorded',fmt(invoice.tax)])
+    data.extend([['','','Grand Total',fmt(invoice.total)],['','','Paid',fmt(invoice.paid)]])
+    table=Table(data,colWidths=[238,45,110,111],repeatRows=1,hAlign='LEFT')
+    table.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#172B4D')),('TEXTCOLOR',(0,0),(-1,0),colors.white),
+        ('ALIGN',(1,0),(-1,-1),'RIGHT'),('BOTTOMPADDING',(0,0),(-1,-1),8),('TOPPADDING',(0,0),(-1,-1),8),
+        ('LINEBELOW',(0,0),(-1,-1),.3,colors.lightgrey),('VALIGN',(0,0),(-1,-1),'TOP'),('FONTNAME',(2,-2),(-1,-2),'Helvetica-Bold')]))
+    story.extend([Spacer(1,18),table,Spacer(1,20),paragraph('Thank you. Visit Again!'),paragraph('Powered by Perfumosol')])
+    doc.build(story)
+    return out.getvalue()
 
 def send_invoice(obj,invoice,phone):
     phone=normalize_phone(phone)

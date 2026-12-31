@@ -93,14 +93,17 @@ class BlendQuote(APIView):
         from decimal import Decimal
         branch=sale_branch(request.user,request.data);cart=request.data.get('cart')
         if not isinstance(cart,list) or not cart or len(cart)>100 or any(not isinstance(r,dict) for r in cart):raise ValidationError('Add products to the cart.')
+        manual=s.manual_order_discount(request.user,request.data,cart)
         blend=bool(cart[0].get('productId'))
         if any(bool(r.get('productId'))!=blend for r in cart):raise ValidationError('Complete one cart type at a time.')
         requirements=defaultdict(lambda:Decimal(0));total=Decimal(0);entries=[]
         if blend:
             products=prepare_lines(request.user,branch,cart,lock=False)
             for row in cart:
-                product=products[row['productId']];qty=s.integer(row.get('qty'));rate=product._pricing['price'];total+=rate*qty
-                entries.append(dict(productId=product.pk,key=product.pk,qty=qty,rate=rate,minimum=product.minSellingPrice))
+                product=products[row['productId']];qty=s.integer(row.get('qty'));rate=product._pricing['price'];base=rate*qty-s.D(row.get('discount',0))
+                if base<0 or base/qty<product.minSellingPrice:raise ValidationError('Line discount breaches minimum selling price.')
+                total+=base
+                entries.append(dict(productId=product.pk,key=product.pk,qty=qty,rate=rate,lineTotal=base,minimum=product.minSellingPrice))
                 for required in product_requirements(product,qty):requirements[required['materialId']]+=required['quantity']
             stock_location=perfume_stock_location(request.user,branch)
         else:
@@ -118,10 +121,6 @@ class BlendQuote(APIView):
         from apps.promotions.services import quote_promotions
         offer,eligible_offers,selected=quote_promotions(request.user.organization,branch,entries,request.data.get('offerId'),request.data.get('couponCode'))
         promotion=offer['discount'] if offer else Decimal(0)
-        manual=s.D(request.data.get('discount',0))
-        from apps.accounts.permissions import has
-        if not has(request.user,'*') and (manual or any(s.D(row.get('discount',0)) for row in cart)):
-            raise ValidationError('Manual discounts require administrator access.')
         if manual>total-promotion:raise ValidationError('Order discount exceeds subtotal after promotions.')
         payable=s.cash(total-promotion-manual)
         # Match the posting service's remaining-price floor before confirming.
@@ -141,7 +140,7 @@ class BlendQuote(APIView):
                 missing_stock.append(f"{material.name}: required {required_qty}, available {actual} {material.unit}")
         if missing_stock:raise ValidationError({'detail':'Insufficient stock at '+stock_location.name,'materials':missing_stock})
         taxes=s.tax_breakdown(payable,request.data)
-        return Response(s.json_num(dict(branchId=branch.pk,subtotal=s.cash(total),discount=promotion+manual,promotionDiscount=promotion,eligibleOffers=eligible_offers,offer=selected,couponApplied=bool(selected and str(request.data.get("couponCode") or "").strip()),total=payable,taxTotal=taxes['tax'],**taxes,ingredients=[dict(materialId=k,name=m.Material.objects.get(pk=k).name,required=q,available=stock_quantities.get(k, Decimal(0)),unit=m.Material.objects.get(pk=k).unit) for k,q in sorted(requirements.items())])))
+        return Response(s.json_num(dict(branchId=branch.pk,subtotal=s.cash(total),discount=promotion+manual,manualDiscount=manual,promotionDiscount=promotion,eligibleOffers=eligible_offers,offer=selected,couponApplied=bool(selected and str(request.data.get("couponCode") or "").strip()),total=payable,taxTotal=taxes['tax'],**taxes,ingredients=[dict(materialId=k,name=m.Material.objects.get(pk=k).name,required=q,available=stock_quantities.get(k, Decimal(0)),unit=m.Material.objects.get(pk=k).unit) for k,q in sorted(requirements.items())])))
 
 @extend_schema(exclude=True)
 class BlendStatus(APIView):
