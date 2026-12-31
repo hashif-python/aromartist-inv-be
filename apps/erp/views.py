@@ -35,6 +35,8 @@ class InputSerializer(serializers.Serializer):
     warehouseName=serializers.CharField(required=False)
     branchId=serializers.CharField(required=False)
     customerId=serializers.CharField(required=False)
+    customerName=serializers.CharField(required=False,allow_blank=True,max_length=160)
+    customerMobile=serializers.CharField(required=False,allow_blank=True,max_length=40)
     supplierName=serializers.CharField(required=False)
     sourceType=serializers.CharField(required=False)
     sourceName=serializers.CharField(required=False)
@@ -528,9 +530,12 @@ class InvoiceViewSet(PostedViewSet):
         obj=self.get_object()
         for field in ['total','subtotal','discount','tax','paid']:
             if field in request.data and svc.D(request.data[field])!=getattr(obj,field): raise ValidationError('Posted invoice amounts cannot be edited. Use a sales return.')
-        for field in ['customerName','customerMobile']:
-            if field in request.data: setattr(obj,field,str(request.data[field]).strip())
-        if not obj.customerName: raise ValidationError('Customer name is required.')
+        name,mobile=svc.validate_invoice_contact({
+            'customerName':request.data.get('customerName',obj.customerName),
+            'customerMobile':request.data.get('customerMobile',obj.customerMobile),
+        })
+        if not name: raise ValidationError('Customer name is required.')
+        obj.customerName=name;obj.customerMobile=mobile
         obj.full_clean();obj.save();return self.output(obj)
 class SalesReturnViewSet(InvoiceViewSet):
     update=PostedViewSet.update

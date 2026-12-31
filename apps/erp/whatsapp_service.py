@@ -83,7 +83,7 @@ def invoice_pdf(invoice):
     story.append(Spacer(1,12))
     for text in [f'Bill No: {invoice.invoiceNumber}',f"Date: {details['receiptDate']}",
                  f"Time: {details['receiptTime']}",f'Payment: {invoice.paymentMethod}',
-                 f'Customer: {invoice.customerName or "Walk-in customer"}',f'Phone: {invoice.customerMobile or "-"}',
+                 f'Customer name: {invoice.customerName or "Walk-in customer"}',f'Customer phone: {invoice.customerMobile or "-"}',
                  f"Order Type: {details['orderType']}",f'Cashier: {invoice.salesperson.get_full_name() or invoice.salesperson.username}']:
         story.append(paragraph(text))
     if invoice.paymentMethod=='Split':

@@ -12,6 +12,7 @@ from rest_framework.exceptions import ValidationError, PermissionDenied
 from apps.accounts.permissions import has
 from .models import *
 from .category_utils import material_type
+from .customer_snapshot import submitted_contact, invoice_contact
 
 ZERO=Decimal('0')
 def D(value,positive=False):
@@ -323,11 +324,17 @@ def tax_breakdown(total,data):
     cgst=ZERO if interstate else cash(tax/2)
     return dict(gstRate=rate,taxableAmount=taxable,tax=tax,cgst=cgst,sgst=ZERO if interstate else tax-cgst,igst=tax if interstate else ZERO)
 
+def validate_invoice_contact(data):
+    try:return submitted_contact(data)
+    except ValueError as exc:raise ValidationError(str(exc))
+
+
 def checkout(user,data):
     from .direct_perfume import sale_branch
     loc=sale_branch(user,data)
     cart=data.get('cart',[])
     if not isinstance(cart,list) or len(cart)>100 or any(not isinstance(row,dict) for row in cart):raise ValidationError('Invalid cart.')
+    contact_name,contact_mobile=validate_invoice_contact(data)
     key=str(data.get('checkoutKey','')).strip()
     fingerprint=''
     if key:
@@ -341,21 +348,25 @@ def checkout(user,data):
         if data.get("couponCode"):
             from apps.promotions.services import normalize_coupon
             relevant["couponCode"]=normalize_coupon(data["couponCode"])
+        legacy_fingerprint=hashlib.sha256(json.dumps(relevant,sort_keys=True).encode()).hexdigest()
+        if contact_name:relevant["customerName"]=contact_name
         fingerprint=hashlib.sha256(json.dumps(relevant,sort_keys=True).encode()).hexdigest()
         existing=Invoice.objects.filter(organization=user.organization,checkoutKey=key).first()
         if existing:
-            if existing.salesperson_id!=user.pk or existing.branch_id!=loc.pk or existing.checkoutFingerprint!=fingerprint: raise ValidationError('This checkout request key was already used for a different sale.')
+            if existing.salesperson_id!=user.pk or existing.branch_id!=loc.pk or existing.checkoutFingerprint not in (fingerprint,legacy_fingerprint): raise ValidationError('This checkout request key was already used for a different sale.')
             return existing
     manual=manual_order_discount(user,data,cart)
     from apps.pos.models import Shift
     if Shift.objects.filter(cashier=user,register__branch=loc,closed_at=None,closingRequested=True).exists(): raise ValidationError('Register closing is awaiting approval; new sales are blocked.')
     if not cart: raise ValidationError('Cart cannot be empty.')
     customer=None
-    if data.get('customerId') and data['customerId']!='cust-walkin': customer=owned(Customer,data['customerId'],user)
-    elif data.get('customerMobile') and data['customerMobile']!='0000000000': customer=Customer.objects.filter(organization=user.organization,mobile=data['customerMobile']).first()
+    selected=bool(data.get('customerId') and data['customerId']!='cust-walkin')
+    if selected: customer=owned(Customer,data['customerId'],user)
+    elif contact_mobile: customer=Customer.objects.filter(organization=user.organization,mobile=contact_mobile).first()
+    snapshot_name,snapshot_mobile=invoice_contact(contact_name,contact_mobile,customer,selected)
     method=data.get('paymentMethod','Cash')
     if method not in ['Cash','Card','Bank','UPI','Credit','Bank Transfer','Split']: raise ValidationError('Unsupported payment method.')
-    inv=Invoice.objects.create(organization=user.organization,invoiceNumber='',branch=loc,customer=customer,customerName=customer.name if customer else 'Walk-in Customer',customerMobile=customer.mobile if customer else '',salesperson=user,date=timezone.localdate(),paymentMethod=method,checkoutKey=key,checkoutFingerprint=fingerprint)
+    inv=Invoice.objects.create(organization=user.organization,invoiceNumber='',branch=loc,customer=customer,customerName=snapshot_name,customerMobile=snapshot_mobile,salesperson=user,date=timezone.localdate(),paymentMethod=method,checkoutKey=key,checkoutFingerprint=fingerprint)
     from .direct_perfume import prepare_lines,post_line
     prepared=prepare_lines(user,loc,cart)
     seen=set()

@@ -279,6 +279,7 @@ class Mobile(APIView):
                         if row.get('recipeRevision') is None or not row.get('pricingToken'):raise ValidationError('Refresh the perfume product before saving this draft.')
                     elif not e.Variant.objects.filter(organization=u.organization,pk=row.get('id')).exists():raise ValidationError('Unknown variant.')
                 s.manual_order_discount(u,payload,payload['cart'])
+                s.validate_invoice_contact(payload)
                 if not d:d=p.Draft(organization=u.organization,cashier=u,branch=b)
                 d.payload=payload;d.label=str(data.get('label','Held sale'))[:100]
             if pk:d.revision+=1
