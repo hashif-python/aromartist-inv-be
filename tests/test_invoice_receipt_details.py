@@ -70,3 +70,24 @@ class ReceiptDetailsTests(TestCase):
     def test_unknown_shop_does_not_use_aromartist_brand(self):
         self.invoice.organization.name='Different shop'
         self.assertEqual(invoice_receipt_details(self.invoice)['receiptBusinessName'],'Different shop')
+
+    def test_customer_pdf_hides_tax_but_preserves_recorded_tax_and_total(self):
+        from io import BytesIO
+        self.invoice.tax=Decimal('91.37')
+        self.invoice.taxableAmount=Decimal('507.63')
+        self.invoice.cgst=Decimal('45.69')
+        self.invoice.sgst=Decimal('45.68')
+        self.invoice.save()
+        pdf=invoice_pdf(self.invoice)
+        self.assertTrue(pdf.startswith(b'%PDF-'))
+        try:
+            from pypdf import PdfReader
+        except ImportError:
+            return
+        text='\n'.join(p.extract_text() for p in PdfReader(BytesIO(pdf)).pages)
+        self.assertIn('SALES RECEIPT',text)
+        self.assertIn('599.00',text)
+        for label in ('Taxable value','GST','TAX INVOICE','91.37','507.63'):
+            self.assertNotIn(label,text)
+        self.invoice.refresh_from_db()
+        self.assertEqual(self.invoice.tax,Decimal('91.37'))

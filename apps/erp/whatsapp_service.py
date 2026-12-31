@@ -78,7 +78,7 @@ def invoice_pdf(invoice):
     story=[paragraph(details['receiptBusinessName'],styles['Title'])]
     for text in (details['branchAddress'],
                  f"Phone: {details['branchPhone']}" if details['branchPhone'] else '',
-                 invoice.branch.name,'TAX INVOICE' if invoice.tax else 'SALES RECEIPT'):
+                 invoice.branch.name,'SALES RECEIPT'):
         if text:story.append(paragraph(text))
     story.append(Spacer(1,12))
     for text in [f'Bill No: {invoice.invoiceNumber}',f"Date: {details['receiptDate']}",
@@ -96,12 +96,6 @@ def invoice_pdf(invoice):
         if line.discount:name+='<br/>Discount: '+fmt(line.discount)
         data.append([Paragraph(name,normal),str(line.qty),fmt(line.rate),fmt(line.total)])
     data.extend([['','','Sub Total',fmt(invoice.subtotal)],['','','(-) Discount',fmt(invoice.discount)]])
-    if invoice.tax:
-        data.append(['','','Taxable value',fmt(invoice.taxableAmount or invoice.total-invoice.tax)])
-        if invoice.igst:data.append(['','','IGST',fmt(invoice.igst)])
-        elif invoice.cgst or invoice.sgst:
-            data.extend([['','','CGST',fmt(invoice.cgst)],['','','SGST',fmt(invoice.sgst)]])
-        else:data.append(['','','GST recorded',fmt(invoice.tax)])
     data.extend([['','','Grand Total',fmt(invoice.total)],['','','Paid',fmt(invoice.paid)]])
     table=Table(data,colWidths=[238,45,110,111],repeatRows=1,hAlign='LEFT')
     table.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#172B4D')),('TEXTCOLOR',(0,0),(-1,0),colors.white),

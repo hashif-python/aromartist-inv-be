@@ -51,7 +51,11 @@ class OfferSerializer(serializers.ModelSerializer):
             data['automatic']=False
             data['code']=code
         elif not code:
-            raise serializers.ValidationError({'code':'Enter an offer code, or select coupon code generation.'})
+            if self.instance:
+                code=self.instance.code
+            else:
+                code='OFFER-'+secrets.token_hex(8).upper()
+            data['code']=code
         if self.instance and self.instance.redemption_set.exists() and (coupon!=self.instance.requires_coupon or code!=self.instance.code):
             raise serializers.ValidationError('Coupon type and code cannot change after redemption.')
         if user:

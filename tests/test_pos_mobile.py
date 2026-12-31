@@ -77,6 +77,49 @@ class MobilePOS(TestCase):
   self.open();self.mobile('checkout',{'cart':[{'id':self.v.pk,'qty':1}],'paymentMethod':'Cash','checkoutKey':'short-cash-key','tendered':1},400);self.assertEqual(self.balance(self.v,self.br),20)
   self.br.warehouse=None;self.br.save();self.mobile('checkout',{'cart':[{'id':self.v.pk,'qty':1}],'paymentMethod':'Cash','checkoutKey':'warehouse-key'},400)
 
+ def test_mobile_selects_eligible_existing_offer_without_management_permission(self):
+  from apps.promotions.models import Offer,Redemption
+  self.api.force_authenticate(self.user)
+  base=dict(name='Automatic offer',code='',offer_type='FIXED_DISCOUNT',discount_amount=20,status='active',branches=[self.br.pk],products=[])
+  auto=self.post('offers/',base)
+  manual=self.post('offers/',{**base,'name':'Manual discount offer','automatic':False,'discount_amount':50})
+  self.assertTrue(auto['code'].startswith('OFFER-'))
+  self.assertNotEqual(auto['code'],manual['code'])
+  self.assertEqual(manual['name'],'Manual discount offer')
+  self.assertEqual(manual['products'],[])
+  self.api.force_authenticate(self.cashier)
+  self.assertEqual(self.api.get('/api/v1/offers/').status_code,403)
+  self.open()
+  cart={'branchId':self.br.pk,'cart':[{'id':self.v.pk,'qty':1}]}
+  quote=self.post('perfume-quote/',cart,200)
+  self.assertEqual(quote['offer']['id'],auto['id'])
+  self.assertEqual({o['id'] for o in quote['eligibleOffers']},{auto['id'],manual['id']})
+  quote=self.post('perfume-quote/',{**cart,'offerId':manual['id']},200)
+  self.assertEqual(quote['total'],549)
+  self.assertEqual(quote['offer']['name'],'Manual discount offer')
+  self.assertEqual(Redemption.objects.count(),0)
+  self.assertEqual(Offer.objects.count(),2)
+  invoice=self.checkout(key='selected-offer-checkout',offerId=manual['id'],expectedTotal=quote['total'])['invoice']
+  self.assertEqual(invoice['total'],549)
+  self.assertEqual(invoice['discount'],50)
+  self.assertGreater(invoice['tax'],0)
+  self.assertEqual(Redemption.objects.get(invoice_id=invoice['id']).offer_id,manual['id'])
+  self.assertEqual(Offer.objects.count(),2)
+
+ def test_all_products_promotion_includes_newly_created_product_but_specific_does_not(self):
+  from apps.erp import models as m
+  from apps.promotions.services import quote_promotions
+  self.api.force_authenticate(self.user)
+  base=dict(name='All products',offer_type='PERCENTAGE_DISCOUNT',discount_percentage=10,status='active',branches=[self.br.pk],products=[])
+  all_offer=self.post('offers/',base)
+  specific=self.post('offers/',{**base,'name':'Specific product','products':[self.prod.pk]})
+  product=m.Product.objects.create(organization=self.org,name='New perfume',code='NEW-PERFUME')
+  result,eligible,selected=quote_promotions(self.org,self.br,[dict(productId=product.pk,qty=1,rate=100)])
+  self.assertEqual([r['id'] for r in eligible],[all_offer['id']])
+  self.assertEqual(selected['discount'],10)
+  self.assertNotEqual(specific['id'],selected['id'])
+
+
 from concurrent.futures import ThreadPoolExecutor
 from unittest import skipUnless
 from django.db import connection,close_old_connections
