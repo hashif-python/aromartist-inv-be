@@ -386,7 +386,7 @@ def checkout(user,data):
     for index,l in enumerate(lines):
         allocated=unallocated if index==len(lines)-1 else min(unallocated,l.total,cash(manual*l.total/remaining)) if remaining else ZERO
         unallocated-=allocated
-        if (l.total-allocated)/l.qty<(l.product.minSellingPrice if l.product_id else l.variant.minSellingPrice): raise ValidationError('Order discount breaches minimum selling price.')
+        if allocated and l.total-allocated<min(l.total,(l.product.minSellingPrice if l.product_id else l.variant.minSellingPrice)*l.qty): raise ValidationError('Order discount breaches minimum selling price.')
         l.total=cash(l.total-allocated);l.save(update_fields=['total'])
     inv.discount=promotion+manual
     inv.total=cash(inv.subtotal-inv.discount)

@@ -8,9 +8,22 @@ class OfferSerializer(serializers.ModelSerializer):
     def get_redemption_count(self,obj):return Redemption.objects.filter(offer=obj).count()
     class Meta:
         model=Offer
-        fields=['id','name','code','description','offer_type','status','starts_at','ends_at','buy_quantity','get_quantity','discount_percentage','discount_amount','repeatable','automatic','requires_coupon','redemption_limit','redemption_count','priority','products','branches']
+        fields=['id','name','code','description','rule','offer_type','status','starts_at','ends_at','buy_quantity','get_quantity','discount_percentage','discount_amount','repeatable','automatic','requires_coupon','redemption_limit','redemption_count','priority','products','branches']
     def validate(self,data):
         kind=data.get('offer_type',getattr(self.instance,'offer_type',None))
+        rule=data.get('rule',getattr(self.instance,'rule','STANDARD'))
+        coupon=data.get('requires_coupon',getattr(self.instance,'requires_coupon',False))
+        if rule=='BUY_50_REWARD_30_50':
+            if kind!='BUY_X_GET_Y' or coupon or data.get('buy_quantity',getattr(self.instance,'buy_quantity',1))!=2 or data.get('get_quantity',getattr(self.instance,'get_quantity',1))!=1:
+                raise serializers.ValidationError({'rule':'The 50 ml offer requires Buy 2 Get 1, without coupon activation.'})
+        elif rule=='SINGLE_ITEM_VOUCHER':
+            if kind!='FIXED_DISCOUNT' or not coupon:
+                raise serializers.ValidationError({'rule':'A single-product voucher must be a fixed-amount coupon.'})
+        elif rule=='BUY_N_PERCENT_ONE':
+            if kind!='PERCENTAGE_DISCOUNT' or coupon or data.get('buy_quantity',getattr(self.instance,'buy_quantity',1))<2 or data.get('get_quantity',getattr(self.instance,'get_quantity',1))!=1 or not 0<data.get('discount_percentage',getattr(self.instance,'discount_percentage',0))<=100:
+                raise serializers.ValidationError({'rule':'Select at least two purchased items and a positive percentage discount on one item.'})
+        if self.instance and self.instance.redemption_set.exists() and rule!=self.instance.rule:
+            raise serializers.ValidationError({'rule':'The rule cannot change after redemption. Create a new promotion instead.'})
         if kind=='BUY_X_GET_Y' and (data.get('buy_quantity',getattr(self.instance,'buy_quantity',1))<1 or data.get('get_quantity',getattr(self.instance,'get_quantity',1))<1):raise serializers.ValidationError('Buy and reward quantities must be positive.')
         if kind=='PERCENTAGE_DISCOUNT' and not 0<=data.get('discount_percentage',getattr(self.instance,'discount_percentage',0))<=100:raise serializers.ValidationError('Percentage must be between 0 and 100.')
         start=data.get('starts_at',getattr(self.instance,'starts_at',None));end=data.get('ends_at',getattr(self.instance,'ends_at',None))

@@ -103,7 +103,7 @@ class BlendQuote(APIView):
                 product=products[row['productId']];qty=s.integer(row.get('qty'));rate=product._pricing['price'];base=rate*qty-s.D(row.get('discount',0))
                 if base<0 or base/qty<product.minSellingPrice:raise ValidationError('Line discount breaches minimum selling price.')
                 total+=base
-                entries.append(dict(productId=product.pk,key=product.pk,qty=qty,rate=rate,lineTotal=base,minimum=product.minSellingPrice))
+                entries.append(dict(productId=product.pk,key=product.pk,qty=qty,rate=rate,lineTotal=base,minimum=product.minSellingPrice,volumeMl=product.fillVolumeMl))
                 for required in product_requirements(product,qty):requirements[required['materialId']]+=required['quantity']
             stock_location=perfume_stock_location(request.user,branch)
         else:
@@ -117,7 +117,7 @@ class BlendQuote(APIView):
                 stock=m.Stock.objects.filter(organization=request.user.organization,location=stock_location,variant=v).values_list('quantity',flat=True).first() or Decimal(0)
                 if stock<qty:raise ValidationError(f'Insufficient stock for {v.name}.')
                 total+=base
-                entries.append(dict(productId=v.productId_id,key=v.pk,qty=qty,rate=v.sellingPrice,lineTotal=base,minimum=v.minSellingPrice))
+                entries.append(dict(productId=v.productId_id,key=v.pk,qty=qty,rate=v.sellingPrice,lineTotal=base,minimum=v.minSellingPrice,volumeMl=v.fillVolumeMl or v.bottleSizeId.volumeMl))
         from apps.promotions.services import quote_promotions
         offer,eligible_offers,selected=quote_promotions(request.user.organization,branch,entries,request.data.get('offerId'),request.data.get('couponCode'))
         promotion=offer['discount'] if offer else Decimal(0)
@@ -130,7 +130,7 @@ class BlendQuote(APIView):
             net=item.get('lineTotal',item['rate']*item['qty'])-(offer['allocations'].get(str(item['key']),Decimal(0)) if offer else Decimal(0))
             allocated=unallocated if index==len(entries)-1 else min(unallocated,net,s.cash(manual*net/remaining)) if remaining else Decimal(0)
             unallocated-=allocated
-            if (net-allocated)/item['qty']<item['minimum']:raise ValidationError('Order discount breaches minimum selling price.')
+            if allocated and net-allocated<min(net,item['minimum']*item['qty']):raise ValidationError('Order discount breaches minimum selling price.')
         stock_quantities=dict(m.Stock.objects.filter(organization=request.user.organization,location=stock_location,material_id__in=requirements.keys()).values_list('material_id','quantity'))
         missing_stock=[]
         for material_id,required_qty in requirements.items():

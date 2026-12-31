@@ -5,6 +5,7 @@ from django.db import models
 from rest_framework.exceptions import ValidationError
 from .models import Offer,Redemption
 from .coupon_rules import fixed_coupon_allocations
+from .retail_rules import reward_allocations
 CENT=Decimal('.01')
 def rounded(n):return n.quantize(CENT,rounding=ROUND_HALF_UP)
 def available(organization,branch):
@@ -28,7 +29,7 @@ def eligible(organization,branch,lines,coupon_code=None,lock=False):
         if qty<=0 or rate<0:raise ValidationError('Invalid offer quote line.')
         normalized.append(dict(productId=str(line['productId']),qty=qty,rate=rate,
             key=str(line.get('key',line['productId'])),base=Decimal(str(line.get('lineTotal',rate*qty))),
-            minimum=Decimal(str(line.get('minimum',0)))))
+            minimum=Decimal(str(line.get('minimum',0))),volume=Decimal(str(line.get('volumeMl') or 0))))
     normalized.sort(key=lambda row:(row['productId'],row['key']))
     qs=available(organization,branch)
     if lock:qs=qs.select_for_update()
@@ -45,12 +46,24 @@ def eligible(organization,branch,lines,coupon_code=None,lock=False):
         ids={str(x.pk) for x in offer.products.all()}
         applicable=[x for x in normalized if not ids or x['productId'] in ids]
         if not applicable:continue
+        rule=getattr(offer,'rule','STANDARD')
+        if rule=='SINGLE_ITEM_VOUCHER' and sum(x['qty'] for x in normalized)!=1:continue
+        if rule in ('BUY_50_REWARD_30_50','BUY_N_PERCENT_ONE'):
+            allocations=reward_allocations(offer,applicable)
+            amount=sum(allocations.values(),Decimal(0))
+            if amount>0:
+                results.append(dict(offer=offer,discount=amount,eligibleIds={x['productId'] for x in applicable},allocations=allocations))
+            continue
         if requires_coupon:
             # One fixed face value per checkout, not a discount per unit.
             # Never consume a coupon for a partial amount or breach a line's minimum price.
             if offer.offer_type!='FIXED_DISCOUNT':continue
             amount=offer.discount_amount
-            allocations=fixed_coupon_allocations(applicable,amount)
+            # These explicitly configured retail vouchers may cross the normal
+            # minimum price, but never exceed one eligible product's value.
+            # Standard coupons retain their existing minimum-price protection.
+            coupon_lines=[dict(x,minimum=Decimal(0)) for x in applicable] if rule=='SINGLE_ITEM_VOUCHER' else applicable
+            allocations=fixed_coupon_allocations(coupon_lines,amount)
             if allocations is None:continue
             results.append(dict(offer=offer,discount=amount,eligibleIds={x['productId'] for x in applicable},allocations=allocations))
             continue
@@ -105,13 +118,17 @@ def quote_promotions(organization,branch,entries,offer_id=None,coupon_code=None)
     candidates=eligible(organization,branch,entries,coupon)
     selected=calculate(organization,branch,entries,offer_id,coupon,results=candidates)
     def info(row):
-        return dict(id=row['offer'].pk,name=row['offer'].name,discount=row['discount'],automatic=row['offer'].automatic)
+        data=dict(id=row['offer'].pk,name=row['offer'].name,discount=row['discount'],automatic=row['offer'].automatic)
+        rule=getattr(row['offer'],'rule','STANDARD')
+        if rule!='STANDARD':
+            data.update(rule=rule,rewardAllocations=[dict(key=key,discount=amount) for key,amount in row['allocations'].items() if amount>0])
+        return data
     return selected,[info(x) for x in candidates if not coupon],info(selected) if selected else None
 
 def apply_to_invoice(invoice,offer_id=None,coupon_code=None):
-    lines=list(invoice.lines.select_related('product','variant__productId').order_by('pk'))
+    lines=list(invoice.lines.select_related('product','variant__productId','variant__bottleSizeId').order_by('pk'))
     entries=[dict(productId=line.product_id or line.variant.productId_id,key=line.variant_id or line.product_id,
-        qty=line.qty,rate=line.rate,lineTotal=line.total,
+        qty=line.qty,rate=line.rate,lineTotal=line.total,volumeMl=line.product.fillVolumeMl if line.product_id else (line.variant.fillVolumeMl or line.variant.bottleSizeId.volumeMl),
         minimum=line.product.minSellingPrice if line.product_id else line.variant.minSellingPrice) for line in lines]
     result=calculate(invoice.organization,invoice.branch,entries,offer_id,coupon_code,lock=True)
     if not result:return None
@@ -124,5 +141,5 @@ def apply_to_invoice(invoice,offer_id=None,coupon_code=None):
     invoice.discount+=applied;invoice.total-=applied
     Redemption.objects.create(organization=invoice.organization,offer=result['offer'],invoice=invoice,discount=applied,
         snapshot={'name':result['offer'].name,'code':result['offer'].code,'type':result['offer'].offer_type,
-                  'coupon':bool(normalize_coupon(coupon_code))})
+                  'coupon':bool(normalize_coupon(coupon_code)), 'rule':getattr(result['offer'],'rule','STANDARD')})
     return applied

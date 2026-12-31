@@ -104,7 +104,7 @@ class Preview(APIView):
         ids=[r.get('productId') for r in rows]
         products={str(p.pk):p for p in Product.objects.filter(organization=request.user.organization,pk__in=ids,status='active')}
         if len(products)!=len(set(ids)):raise ValidationError('Invalid products.')
-        lines=[{'productId':r['productId'],'qty':integer(r.get('qty')),'rate':for_product(request.user,products[str(r['productId'])])['price'] if products[str(r['productId'])].directBlend else products[str(r['productId'])].sellingPrice} for r in rows]
+        lines=[{'productId':r['productId'],'qty':integer(r.get('qty')),'volumeMl':products[str(r['productId'])].fillVolumeMl,'rate':for_product(request.user,products[str(r['productId'])])['price'] if products[str(r['productId'])].directBlend else products[str(r['productId'])].sellingPrice} for r in rows]
         result,eligible_offers,selected=quote_promotions(request.user.organization,branch,lines,request.data.get('offerId'),request.data.get('couponCode'))
         subtotal=sum((l['rate']*l['qty'] for l in lines),0)
         return Response({'subtotal':str(subtotal),'discount':str(result['discount'] if result else 0),'total':str(subtotal-(result['discount'] if result else 0)),'offer':selected,'eligibleOffers':eligible_offers})

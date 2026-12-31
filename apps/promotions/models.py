@@ -3,6 +3,8 @@ from apps.erp.models import TenantModel, Product, Location, Invoice, money
 
 class Offer(TenantModel):
     TYPES=[('BUY_X_GET_Y','Buy X Get Y'),('PERCENTAGE_DISCOUNT','Percentage discount'),('FIXED_DISCOUNT','Fixed discount')]
+    RULES=[('STANDARD','Standard promotion'),('BUY_50_REWARD_30_50','Buy two 50 ml, get 30/50 ml free'),('SINGLE_ITEM_VOUCHER','Single-product voucher'),('BUY_N_PERCENT_ONE','Buy N, discount one purchased unit')]
+    rule=models.CharField(max_length=32,choices=RULES,default='STANDARD')
     name=models.CharField(max_length=160)
     code=models.CharField(max_length=50)
     description=models.TextField(blank=True)
@@ -24,6 +26,12 @@ class Offer(TenantModel):
     class Meta:
         constraints=[
             models.UniqueConstraint(fields=['organization','code'],name='promotion_code_org'),
+            models.CheckConstraint(condition=(
+                models.Q(rule='STANDARD') |
+                models.Q(rule='BUY_50_REWARD_30_50',offer_type='BUY_X_GET_Y',requires_coupon=False,buy_quantity=2,get_quantity=1) |
+                models.Q(rule='SINGLE_ITEM_VOUCHER',offer_type='FIXED_DISCOUNT',requires_coupon=True) |
+                models.Q(rule='BUY_N_PERCENT_ONE',offer_type='PERCENTAGE_DISCOUNT',requires_coupon=False,buy_quantity__gte=2,get_quantity=1,discount_percentage__gt=0,discount_percentage__lte=100)
+            ),name='promotion_rule_valid'),
             models.CheckConstraint(condition=(
                 models.Q(requires_coupon=False) |
                 models.Q(offer_type='FIXED_DISCOUNT',redemption_limit=1,automatic=False,repeatable=False,discount_percentage=0)
